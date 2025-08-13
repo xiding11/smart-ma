@@ -1,17 +1,17 @@
 import {
   ChannelType,
-  ChartDataPoint,
-  GetChartDataRequest,
-  GetChartDataResponse,
-  GetJourneyEditorStatsRequest,
-  GetJourneyEditorStatsResponse,
-  GetSummarizedDataRequest,
-  GetSummarizedDataResponse,
-  ResolvedChartGranularity,
+  type ChartDataPoint,
+  type GetChartDataRequest,
+  type GetChartDataResponse,
+  type GetJourneyEditorStatsRequest,
+  type GetJourneyEditorStatsResponse,
+  type GetSummarizedDataRequest,
+  type GetSummarizedDataResponse,
+  type ResolvedChartGranularity,
 } from "isomorphic-lib/src/types";
 
-import { ClickHouseQueryBuilder, query as chQuery } from "./clickhouse";
 import logger from "./logger";
+import { query as srQuery } from "./starrocks";
 import { InternalEventType } from "./types";
 
 /**
@@ -56,9 +56,9 @@ function selectAutoGranularity({
 }
 
 /**
- * Convert granularity to ClickHouse time function
+ * Convert granularity to StarRocks time function
  */
-function getClickHouseTimeFunction({
+function getStarRocksTimeFunction({
   granularity,
   startDate,
   endDate,
@@ -75,27 +75,27 @@ function getClickHouseTimeFunction({
 
   switch (actualGranularity) {
     case "30second":
-      return "toStartOfInterval(processing_time, INTERVAL 30 SECOND)";
+      return "date_trunc('minute', processing_time)"; // StarRocks doesn't have 30-second intervals, use minute
     case "1minute":
-      return "toStartOfMinute(processing_time)";
+      return "date_trunc('minute', processing_time)";
     case "5minutes":
-      return "toStartOfInterval(processing_time, INTERVAL 5 MINUTE)";
+      return "date_format(from_unixtime(floor(unix_timestamp(processing_time)/300)*300), '%Y-%m-%d %H:%i:%s')";
     case "10minutes":
-      return "toStartOfInterval(processing_time, INTERVAL 10 MINUTE)";
+      return "date_format(from_unixtime(floor(unix_timestamp(processing_time)/600)*600), '%Y-%m-%d %H:%i:%s')";
     case "30minutes":
-      return "toStartOfInterval(processing_time, INTERVAL 30 MINUTE)";
+      return "date_format(from_unixtime(floor(unix_timestamp(processing_time)/1800)*1800), '%Y-%m-%d %H:%i:%s')";
     case "1hour":
-      return "toStartOfHour(processing_time)";
+      return "date_trunc('hour', processing_time)";
     case "6hours":
-      return "toStartOfInterval(processing_time, INTERVAL 6 HOUR)";
+      return "date_format(from_unixtime(floor(unix_timestamp(processing_time)/21600)*21600), '%Y-%m-%d %H:%i:%s')";
     case "12hours":
-      return "toStartOfInterval(processing_time, INTERVAL 12 HOUR)";
+      return "date_format(from_unixtime(floor(unix_timestamp(processing_time)/43200)*43200), '%Y-%m-%d %H:%i:%s')";
     case "1day":
-      return "toStartOfDay(processing_time)";
+      return "date_trunc('day', processing_time)";
     case "7days":
-      return "toStartOfInterval(processing_time, INTERVAL 7 DAY)";
+      return "date_format(from_unixtime(floor(unix_timestamp(processing_time)/604800)*604800), '%Y-%m-%d %H:%i:%s')";
     case "30days":
-      return "toStartOfInterval(processing_time, INTERVAL 30 DAY)";
+      return "date_format(from_unixtime(floor(unix_timestamp(processing_time)/2592000)*2592000), '%Y-%m-%d %H:%i:%s')";
     case "auto":
     default:
       // Fallback to hourly
@@ -127,24 +127,25 @@ export async function getChartData({
   groupBy,
   filters,
 }: GetChartDataRequest): Promise<GetChartDataResponse> {
-  const qb = new ClickHouseQueryBuilder();
-  const workspaceIdParam = qb.addQueryValue(workspaceId, "String");
-
-  // Build filter clauses
+  // Build filter clauses using parameterized queries
+  const params: unknown[] = [workspaceId];
   let filterClauses = "";
+
   if (filters) {
     const conditions: string[] = [];
 
     if (filters.journeyIds && filters.journeyIds.length > 0) {
       conditions.push(
-        `JSONExtractString(properties, 'journeyId') IN ${qb.addQueryValue(filters.journeyIds, "Array(String)")}`,
+        `GET_JSON_STRING(properties, '$.journeyId') IN (${filters.journeyIds.map(() => "?").join(", ")})`,
       );
+      params.push(...filters.journeyIds);
     }
 
     if (filters.broadcastIds && filters.broadcastIds.length > 0) {
       conditions.push(
-        `JSONExtractString(properties, 'broadcastId') IN ${qb.addQueryValue(filters.broadcastIds, "Array(String)")}`,
+        `GET_JSON_STRING(properties, '$.broadcastId') IN (${filters.broadcastIds.map(() => "?").join(", ")})`,
       );
+      params.push(...filters.broadcastIds);
     }
 
     if (filters.channels && filters.channels.length > 0) {
@@ -153,19 +154,20 @@ export async function getChartData({
       filters.channels.forEach((channel) => {
         if (channel === "Email") {
           channelConditions.push(`(
-            (event = '${InternalEventType.MessageSent}' AND JSON_VALUE(properties, '$.variant.type') = 'Email') OR
+            (event = '${InternalEventType.MessageSent}' AND JSON_QUERY(properties, '$.variant.type') = '"Email"') OR
             event IN ('${InternalEventType.EmailDelivered}', '${InternalEventType.EmailOpened}', '${InternalEventType.EmailClicked}', '${InternalEventType.EmailBounced}', '${InternalEventType.EmailMarkedSpam}', '${InternalEventType.EmailDropped}')
           )`);
         } else if (channel === "Sms") {
           channelConditions.push(`(
-            (event = '${InternalEventType.MessageSent}' AND JSON_VALUE(properties, '$.variant.type') = 'Sms') OR
+            (event = '${InternalEventType.MessageSent}' AND JSON_QUERY(properties, '$.variant.type') = '"Sms"') OR
             event IN ('${InternalEventType.SmsDelivered}', '${InternalEventType.SmsFailed}')
           )`);
         } else {
           // For other channels, only include sent messages of that type
           channelConditions.push(
-            `(event = '${InternalEventType.MessageSent}' AND JSON_VALUE(properties, '$.variant.type') = ${qb.addQueryValue(channel, "String")})`,
+            `(event = '${InternalEventType.MessageSent}' AND JSON_QUERY(properties, '$.variant.type') = ?)`,
           );
+          params.push(`"${channel}"`); // JSON_QUERY returns values with quotes
         }
       });
 
@@ -176,20 +178,23 @@ export async function getChartData({
 
     if (filters.providers && filters.providers.length > 0) {
       conditions.push(
-        `JSON_VALUE(properties, '$.variant.provider.type') IN ${qb.addQueryValue(filters.providers, "Array(String)")}`,
+        `JSON_QUERY(properties, '$.variant.provider.type') IN (${filters.providers.map(() => "?").join(", ")})`,
       );
+      params.push(...filters.providers.map((p) => `"${p}"`)); // JSON_QUERY returns values with quotes
     }
 
     if (filters.messageStates && filters.messageStates.length > 0) {
       conditions.push(
-        `event IN ${qb.addQueryValue(filters.messageStates, "Array(String)")}`,
+        `event IN (${filters.messageStates.map(() => "?").join(", ")})`,
       );
+      params.push(...filters.messageStates);
     }
 
     if (filters.templateIds && filters.templateIds.length > 0) {
       conditions.push(
-        `JSONExtractString(properties, 'templateId') IN ${qb.addQueryValue(filters.templateIds, "Array(String)")}`,
+        `GET_JSON_STRING(properties, '$.templateId') IN (${filters.templateIds.map(() => "?").join(", ")})`,
       );
+      params.push(...filters.templateIds);
     }
 
     if (conditions.length > 0) {
@@ -203,22 +208,23 @@ export async function getChartData({
   if (groupBy) {
     switch (groupBy) {
       case "journey":
-        selectClause = "JSONExtractString(properties, 'journeyId') as groupKey";
+        selectClause = "GET_JSON_STRING(properties, '$.journeyId') as groupKey";
         break;
       case "broadcast":
         selectClause =
-          "JSONExtractString(properties, 'broadcastId') as groupKey";
+          "GET_JSON_STRING(properties, '$.broadcastId') as groupKey";
         break;
       case "messageTemplate":
         selectClause =
-          "JSONExtractString(properties, 'templateId') as groupKey";
+          "GET_JSON_STRING(properties, '$.templateId') as groupKey";
         break;
       case "channel":
-        selectClause = "JSON_VALUE(properties, '$.variant.type') as groupKey";
+        selectClause =
+          "CAST(JSON_QUERY(properties, '$.variant.type') AS VARCHAR) as groupKey";
         break;
       case "provider":
         selectClause =
-          "JSON_VALUE(properties, '$.variant.provider.type') as groupKey";
+          "CAST(JSON_QUERY(properties, '$.variant.provider.type') AS VARCHAR) as groupKey";
         break;
       case "messageState":
         selectClause = "event as groupKey";
@@ -230,12 +236,12 @@ export async function getChartData({
   const resolvedGranularity: ResolvedChartGranularity =
     granularity === "auto"
       ? (selectAutoGranularity({
-          startDate,
-          endDate,
-        }) as ResolvedChartGranularity)
+        startDate,
+        endDate,
+      }) as ResolvedChartGranularity)
       : granularity;
 
-  const timeFunction = getClickHouseTimeFunction({
+  const timeFunction = getStarRocksTimeFunction({
     granularity,
     startDate,
     endDate,
@@ -290,13 +296,16 @@ export async function getChartData({
         processing_time,
         event,
         properties,
-        if(event = '${InternalEventType.MessageSent}', message_id, JSON_VALUE(properties, '$.messageId')) as origin_message_id,
+        CASE 
+          WHEN event = '${InternalEventType.MessageSent}' THEN message_id 
+          ELSE GET_JSON_STRING(properties, '$.messageId') 
+        END as origin_message_id,
         ${groupSelectClause.replace(/properties/g, "uev.properties")}
       FROM user_events_v2 AS uev
       WHERE
-        workspace_id = ${workspaceIdParam}
-        AND processing_time >= parseDateTimeBestEffort(${qb.addQueryValue(startDate, "String")}, 'UTC')
-        AND processing_time <= parseDateTimeBestEffort(${qb.addQueryValue(endDate, "String")}, 'UTC')
+        workspace_id = ?
+        AND processing_time >= ?
+        AND processing_time <= ?
         AND event_type = 'track'
         AND event IN (${eventStates.map((e) => `'${e}'`).join(", ")})
         ${filterClauses.replace(/properties/g, "uev.properties")}
@@ -306,59 +315,58 @@ export async function getChartData({
         origin_message_id,
         groupKey,
         ${timeFunction} as timestamp,
-        countIf(event = '${InternalEventType.MessageSent}') > 0 as has_sent,
-        countIf(event IN ('${InternalEventType.EmailDelivered}', '${InternalEventType.SmsDelivered}')) > 0 as has_delivered,
-        countIf(event = '${InternalEventType.EmailOpened}') > 0 as has_opened,
-        countIf(event = '${InternalEventType.EmailClicked}') > 0 as has_clicked,
-        countIf(event IN ('${InternalEventType.EmailBounced}', '${InternalEventType.SmsFailed}')) > 0 as has_bounced
+        SUM(CASE WHEN event = '${InternalEventType.MessageSent}' THEN 1 ELSE 0 END) > 0 as has_sent,
+        SUM(CASE WHEN event IN ('${InternalEventType.EmailDelivered}', '${InternalEventType.SmsDelivered}') THEN 1 ELSE 0 END) > 0 as has_delivered,
+        SUM(CASE WHEN event = '${InternalEventType.EmailOpened}' THEN 1 ELSE 0 END) > 0 as has_opened,
+        SUM(CASE WHEN event = '${InternalEventType.EmailClicked}' THEN 1 ELSE 0 END) > 0 as has_clicked,
+        SUM(CASE WHEN event IN ('${InternalEventType.EmailBounced}', '${InternalEventType.SmsFailed}') THEN 1 ELSE 0 END) > 0 as has_bounced
       FROM message_events
       WHERE origin_message_id != ''
       GROUP BY origin_message_id, groupKey, timestamp
     )
-    ${
-      groupBy === "messageState"
-        ? `
+    ${groupBy === "messageState"
+      ? `
     SELECT
       timestamp,
       event_type as groupKey,
       sum(count) as count
     FROM (
-      SELECT timestamp, 'sent' as event_type, sum(toUInt64(has_sent)) as count
+      SELECT timestamp, 'sent' as event_type, SUM(CAST(has_sent AS INT)) as count
       FROM message_states_per_message
       WHERE has_sent = 1
       GROUP BY timestamp
 
       UNION ALL
 
-      SELECT timestamp, 'delivered' as event_type, sum(toUInt64(has_delivered)) as count
+      SELECT timestamp, 'delivered' as event_type, SUM(CAST(has_delivered AS INT)) as count
       FROM message_states_per_message
       WHERE has_delivered = 1
       GROUP BY timestamp
 
       UNION ALL
 
-      SELECT timestamp, 'opened' as event_type, sum(toUInt64(has_opened)) as count
+      SELECT timestamp, 'opened' as event_type, SUM(CAST(has_opened AS INT)) as count
       FROM message_states_per_message
       WHERE has_opened = 1
       GROUP BY timestamp
 
       UNION ALL
 
-      SELECT timestamp, 'clicked' as event_type, sum(toUInt64(has_clicked)) as count
+      SELECT timestamp, 'clicked' as event_type, SUM(CAST(has_clicked AS INT)) as count
       FROM message_states_per_message
       WHERE has_clicked = 1
       GROUP BY timestamp
 
       UNION ALL
 
-      SELECT timestamp, 'bounced' as event_type, sum(toUInt64(has_bounced)) as count
+      SELECT timestamp, 'bounced' as event_type, SUM(CAST(has_bounced AS INT)) as count
       FROM message_states_per_message
       WHERE has_bounced = 1
       GROUP BY timestamp
     ) all_states
     GROUP BY timestamp, event_type
     `
-        : `
+      : `
     SELECT
       timestamp,
       ${groupBy ? "groupKey" : "'' as groupKey"},
@@ -382,21 +390,16 @@ export async function getChartData({
     },
     "Executing chart data query",
   );
-  const result = await chQuery({
-    query,
-    query_params: qb.getQueries(),
-    format: "JSONEachRow",
-    clickhouse_settings: {
-      date_time_output_format: "iso",
-      function_json_value_return_type_allow_complex: 1,
-    },
-  });
 
-  const rows = await result.json<{
+  params.push(workspaceId, startDate, endDate);
+
+  const result = await srQuery(query, params);
+
+  const rows = result as {
     timestamp: string;
     count: string | number;
     groupKey?: string;
-  }>();
+  }[];
 
   // For this stage, we return IDs only without resolving names
   // This removes the resource name lookup logic as specified in Stage 4
@@ -406,8 +409,8 @@ export async function getChartData({
       timestamp: row.timestamp,
       count:
         typeof row.count === "string" ? parseInt(row.count, 10) : row.count,
-      groupKey: row.groupKey || undefined,
-      groupLabel: row.groupKey || undefined, // Use ID as label since we're not resolving names
+      groupKey: row.groupKey ?? undefined,
+      groupLabel: row.groupKey ?? undefined, // Use ID as label since we're not resolving names
     };
   });
 
@@ -423,48 +426,53 @@ export async function getSummarizedData({
   endDate,
   filters,
 }: GetSummarizedDataRequest): Promise<GetSummarizedDataResponse> {
-  const qb = new ClickHouseQueryBuilder();
-  const workspaceIdParam = qb.addQueryValue(workspaceId, "String");
-
-  // Build filter clauses
+  // Build filter clauses using parameterized queries
+  const params: unknown[] = [workspaceId];
   let filterClauses = "";
+
   if (filters) {
     const conditions: string[] = [];
 
     if (filters.journeyIds && filters.journeyIds.length > 0) {
       conditions.push(
-        `JSONExtractString(properties, 'journeyId') IN ${qb.addQueryValue(filters.journeyIds, "Array(String)")}`,
+        `GET_JSON_STRING(properties, '$.journeyId') IN (${filters.journeyIds.map(() => "?").join(", ")})`,
       );
+      params.push(...filters.journeyIds);
     }
 
     if (filters.broadcastIds && filters.broadcastIds.length > 0) {
       conditions.push(
-        `JSONExtractString(properties, 'broadcastId') IN ${qb.addQueryValue(filters.broadcastIds, "Array(String)")}`,
+        `GET_JSON_STRING(properties, '$.broadcastId') IN (${filters.broadcastIds.map(() => "?").join(", ")})`,
       );
+      params.push(...filters.broadcastIds);
     }
 
     if (filters.channel) {
       conditions.push(
-        `(event != '${InternalEventType.MessageSent}' OR JSON_VALUE(properties, '$.variant.type') = ${qb.addQueryValue(filters.channel, "String")})`,
+        `(event != '${InternalEventType.MessageSent}' OR JSON_QUERY(properties, '$.variant.type') = ?)`,
       );
+      params.push(`"${filters.channel}"`); // JSON_QUERY returns values with quotes
     }
 
     if (filters.providers && filters.providers.length > 0) {
       conditions.push(
-        `JSON_VALUE(properties, '$.variant.provider.type') IN ${qb.addQueryValue(filters.providers, "Array(String)")}`,
+        `JSON_QUERY(properties, '$.variant.provider.type') IN (${filters.providers.map(() => "?").join(", ")})`,
       );
+      params.push(...filters.providers.map((p) => `"${p}"`)); // JSON_QUERY returns values with quotes
     }
 
     if (filters.messageStates && filters.messageStates.length > 0) {
       conditions.push(
-        `event IN ${qb.addQueryValue(filters.messageStates, "Array(String)")}`,
+        `event IN (${filters.messageStates.map(() => "?").join(", ")})`,
       );
+      params.push(...filters.messageStates);
     }
 
     if (filters.templateIds && filters.templateIds.length > 0) {
       conditions.push(
-        `JSONExtractString(properties, 'templateId') IN ${qb.addQueryValue(filters.templateIds, "Array(String)")}`,
+        `GET_JSON_STRING(properties, '$.templateId') IN (${filters.templateIds.map(() => "?").join(", ")})`,
       );
+      params.push(...filters.templateIds);
     }
 
     if (conditions.length > 0) {
@@ -515,29 +523,29 @@ export async function getSummarizedData({
   if (!channel) {
     // Default: only sent messages
     summaryFields = `
-      sum(toUInt64(has_sent)) as sent,
+      SUM(CAST(has_sent AS INT)) as sent,
       0 as deliveries,
       0 as opens,
       0 as clicks,
       0 as bounces`;
   } else if (channel === ChannelType.Email) {
     summaryFields = `
-      sum(toUInt64(has_delivered OR has_opened OR has_clicked)) as deliveries,
-      sum(toUInt64(has_sent)) as sent,
-      sum(toUInt64(has_opened OR has_clicked)) as opens,
-      sum(toUInt64(has_clicked)) as clicks,
-      sum(toUInt64(has_bounced)) as bounces`;
+      SUM(CAST(has_delivered OR has_opened OR has_clicked AS INT)) as deliveries,
+      SUM(CAST(has_sent AS INT)) as sent,
+      SUM(CAST(has_opened OR has_clicked AS INT)) as opens,
+      SUM(CAST(has_clicked AS INT)) as clicks,
+      SUM(CAST(has_bounced AS INT)) as bounces`;
   } else if (channel === ChannelType.Sms) {
     summaryFields = `
-      sum(toUInt64(has_delivered)) as deliveries,
-      sum(toUInt64(has_sent)) as sent,
+      SUM(CAST(has_delivered AS INT)) as deliveries,
+      SUM(CAST(has_sent AS INT)) as sent,
       0 as opens,
       0 as clicks,
-      sum(toUInt64(has_bounced)) as bounces`;
+      SUM(CAST(has_bounced AS INT)) as bounces`;
   } else {
     // Other channels: only sent messages
     summaryFields = `
-      sum(toUInt64(has_sent)) as sent,
+      SUM(CAST(has_sent AS INT)) as sent,
       0 as deliveries,
       0 as opens,
       0 as clicks,
@@ -548,12 +556,15 @@ export async function getSummarizedData({
     WITH message_events AS (
       SELECT
         event,
-        if(event = '${InternalEventType.MessageSent}', message_id, JSON_VALUE(properties, '$.messageId')) as origin_message_id
+        CASE 
+          WHEN event = '${InternalEventType.MessageSent}' THEN message_id 
+          ELSE GET_JSON_STRING(properties, '$.messageId') 
+        END as origin_message_id
       FROM user_events_v2
       WHERE
-        workspace_id = ${workspaceIdParam}
-        AND event_time >= parseDateTimeBestEffort(${qb.addQueryValue(startDate, "String")}, 'UTC')
-        AND event_time <= parseDateTimeBestEffort(${qb.addQueryValue(endDate, "String")}, 'UTC')
+        workspace_id = ?
+        AND event_time >= ?
+        AND event_time <= ?
         AND event_type = 'track'
         AND event IN (${eventsInClause})
         ${filterClauses}
@@ -561,11 +572,11 @@ export async function getSummarizedData({
     message_final_states AS (
       SELECT
         origin_message_id,
-        countIf(event = '${InternalEventType.MessageSent}') > 0 as has_sent,
-        countIf(event IN ('${InternalEventType.EmailDelivered}', '${InternalEventType.SmsDelivered}')) > 0 as has_delivered,
-        countIf(event = '${InternalEventType.EmailOpened}') > 0 as has_opened,
-        countIf(event = '${InternalEventType.EmailClicked}') > 0 as has_clicked,
-        countIf(event IN ('${InternalEventType.EmailBounced}', '${InternalEventType.SmsFailed}')) > 0 as has_bounced
+        SUM(CASE WHEN event = '${InternalEventType.MessageSent}' THEN 1 ELSE 0 END) > 0 as has_sent,
+        SUM(CASE WHEN event IN ('${InternalEventType.EmailDelivered}', '${InternalEventType.SmsDelivered}') THEN 1 ELSE 0 END) > 0 as has_delivered,
+        SUM(CASE WHEN event = '${InternalEventType.EmailOpened}' THEN 1 ELSE 0 END) > 0 as has_opened,
+        SUM(CASE WHEN event = '${InternalEventType.EmailClicked}' THEN 1 ELSE 0 END) > 0 as has_clicked,
+        SUM(CASE WHEN event IN ('${InternalEventType.EmailBounced}', '${InternalEventType.SmsFailed}') THEN 1 ELSE 0 END) > 0 as has_bounced
       FROM message_events
       WHERE origin_message_id != ''
       GROUP BY origin_message_id
@@ -588,25 +599,19 @@ export async function getSummarizedData({
     "Executing summarized data query",
   );
 
-  const result = await chQuery({
-    query,
-    query_params: qb.getQueries(),
-    format: "JSONEachRow",
-    clickhouse_settings: {
-      date_time_output_format: "iso",
-      function_json_value_return_type_allow_complex: 1,
-    },
-  });
+  params.push(workspaceId, startDate, endDate);
 
-  const rows = await result.json<{
+  const result = await srQuery(query, params);
+
+  const rows = result as {
     deliveries: string | number;
     sent: string | number;
     opens: string | number;
     clicks: string | number;
     bounces: string | number;
-  }>();
+  }[];
 
-  const rawSummary = rows[0] || {
+  const rawSummary = rows[0] ?? {
     deliveries: "0",
     sent: "0",
     opens: "0",
@@ -655,23 +660,24 @@ export async function getJourneyEditorStats({
   startDate,
   endDate,
 }: GetJourneyEditorStatsRequest): Promise<GetJourneyEditorStatsResponse> {
-  const qb = new ClickHouseQueryBuilder();
-  const workspaceIdParam = qb.addQueryValue(workspaceId, "String");
-  const journeyIdParam = qb.addQueryValue(journeyId, "String");
+  const params: unknown[] = [workspaceId, journeyId, startDate, endDate];
 
   const query = `
     WITH message_events AS (
       SELECT
         event,
-        if(event = '${InternalEventType.MessageSent}', message_id, JSON_VALUE(properties, '$.messageId')) as origin_message_id,
-        JSON_VALUE(properties, '$.nodeId') as node_id
+        CASE 
+          WHEN event = '${InternalEventType.MessageSent}' THEN message_id 
+          ELSE GET_JSON_STRING(properties, '$.messageId') 
+        END as origin_message_id,
+        GET_JSON_STRING(properties, '$.nodeId') as node_id
       FROM user_events_v2
       WHERE
-        workspace_id = ${workspaceIdParam}
-        AND processing_time >= parseDateTimeBestEffort(${qb.addQueryValue(startDate, "String")}, 'UTC')
-        AND processing_time <= parseDateTimeBestEffort(${qb.addQueryValue(endDate, "String")}, 'UTC')
+        workspace_id = ?
+        AND processing_time >= ?
+        AND processing_time <= ?
         AND event_type = 'track'
-        AND JSONExtractString(properties, 'journeyId') = ${journeyIdParam}
+        AND GET_JSON_STRING(properties, '$.journeyId') = ?
         AND event IN (
           '${InternalEventType.MessageSent}',
           '${InternalEventType.EmailDelivered}',
@@ -681,17 +687,17 @@ export async function getJourneyEditorStats({
           '${InternalEventType.EmailBounced}',
           '${InternalEventType.SmsFailed}'
         )
-        AND JSON_VALUE(properties, '$.nodeId') != ''
+        AND GET_JSON_STRING(properties, '$.nodeId') != ''
     ),
     message_states_per_node AS (
       SELECT
         origin_message_id,
         node_id,
-        countIf(event = '${InternalEventType.MessageSent}') > 0 as has_sent,
-        countIf(event IN ('${InternalEventType.EmailDelivered}', '${InternalEventType.SmsDelivered}')) > 0 as has_delivered,
-        countIf(event = '${InternalEventType.EmailOpened}') > 0 as has_opened,
-        countIf(event = '${InternalEventType.EmailClicked}') > 0 as has_clicked,
-        countIf(event IN ('${InternalEventType.EmailBounced}', '${InternalEventType.SmsFailed}')) > 0 as has_bounced
+        SUM(CASE WHEN event = '${InternalEventType.MessageSent}' THEN 1 ELSE 0 END) > 0 as has_sent,
+        SUM(CASE WHEN event IN ('${InternalEventType.EmailDelivered}', '${InternalEventType.SmsDelivered}') THEN 1 ELSE 0 END) > 0 as has_delivered,
+        SUM(CASE WHEN event = '${InternalEventType.EmailOpened}' THEN 1 ELSE 0 END) > 0 as has_opened,
+        SUM(CASE WHEN event = '${InternalEventType.EmailClicked}' THEN 1 ELSE 0 END) > 0 as has_clicked,
+        SUM(CASE WHEN event IN ('${InternalEventType.EmailBounced}', '${InternalEventType.SmsFailed}') THEN 1 ELSE 0 END) > 0 as has_bounced
       FROM message_events
       WHERE origin_message_id != '' AND node_id != ''
       GROUP BY origin_message_id, node_id
@@ -700,7 +706,7 @@ export async function getJourneyEditorStats({
       SELECT
         node_id,
         'sent' as state,
-        sum(toUInt64(has_sent)) as count
+        SUM(CAST(has_sent AS INT)) as count
       FROM message_states_per_node
       WHERE has_sent = 1
       GROUP BY node_id
@@ -710,7 +716,7 @@ export async function getJourneyEditorStats({
       SELECT
         node_id,
         'delivered' as state,
-        sum(toUInt64(has_delivered OR has_opened OR has_clicked)) as count
+        SUM(CAST(has_delivered OR has_opened OR has_clicked AS INT)) as count
       FROM message_states_per_node
       WHERE has_delivered = 1 OR has_opened = 1 OR has_clicked = 1
       GROUP BY node_id
@@ -720,7 +726,7 @@ export async function getJourneyEditorStats({
       SELECT
         node_id,
         'opened' as state,
-        sum(toUInt64(has_opened OR has_clicked)) as count
+        SUM(CAST(has_opened OR has_clicked AS INT)) as count
       FROM message_states_per_node
       WHERE has_opened = 1 OR has_clicked = 1
       GROUP BY node_id
@@ -730,7 +736,7 @@ export async function getJourneyEditorStats({
       SELECT
         node_id,
         'clicked' as state,
-        sum(toUInt64(has_clicked)) as count
+        SUM(CAST(has_clicked AS INT)) as count
       FROM message_states_per_node
       WHERE has_clicked = 1
       GROUP BY node_id
@@ -740,7 +746,7 @@ export async function getJourneyEditorStats({
       SELECT
         node_id,
         'bounced' as state,
-        sum(toUInt64(has_bounced)) as count
+        SUM(CAST(has_bounced AS INT)) as count
       FROM message_states_per_node
       WHERE has_bounced = 1
       GROUP BY node_id
@@ -764,21 +770,13 @@ export async function getJourneyEditorStats({
     "Executing journey editor stats query",
   );
 
-  const result = await chQuery({
-    query,
-    query_params: qb.getQueries(),
-    format: "JSONEachRow",
-    clickhouse_settings: {
-      date_time_output_format: "iso",
-      function_json_value_return_type_allow_complex: 1,
-    },
-  });
+  const result = await srQuery(query, params);
 
-  const rows = await result.json<{
+  const rows = result as {
     node_id: string;
     state: string;
     count: string | number;
-  }>();
+  }[];
 
   // Transform rows into the required format: Record<NodeId, Record<MessageState, number>>
   const nodeStats: Record<string, Record<string, number>> = {};

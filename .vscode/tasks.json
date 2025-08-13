@@ -8,9 +8,8 @@
       "args": [
         "up",
         "-d",
-        "postgres",
         "temporal",
-        "clickhouse-server"
+        "starrocks"
       ],
       "group": "build",
       "presentation": {

@@ -7842,7 +7842,8 @@ describe("computeProperties", () => {
               query,
               query_params: qb.getQueries(),
             });
-            const { data } = await result.json();
+            const resultData = await result.json();
+            const { data } = { data: resultData };
             const values = {
               name,
               query,
@@ -7950,69 +7951,67 @@ describe("computeProperties", () => {
               await Promise.all([
                 user.properties
                   ? findAllUserPropertyAssignments({
-                      userId: user.id,
-                      workspaceId,
-                    }).then((up) =>
-                      expect(
-                        // only check the user id if it's explicitly asserted
-                        // upon, for convenience
-                        user.properties?.id ? up : omit(up, ["id"]),
-                        `${
-                          step.description ? `${step.description}: ` : ""
-                        }user properties for: ${user.id}`,
-                      ).toEqual(user.properties),
-                    )
+                    userId: user.id,
+                    workspaceId,
+                  }).then((up) =>
+                    expect(
+                      // only check the user id if it's explicitly asserted
+                      // upon, for convenience
+                      user.properties?.id ? up : omit(up, ["id"]),
+                      `${step.description ? `${step.description}: ` : ""
+                      }user properties for: ${user.id}`,
+                    ).toEqual(user.properties),
+                  )
                   : null,
                 user.segments
                   ? findAllSegmentAssignments({
-                      userId: user.id,
-                      workspaceId,
-                    }).then((s) => {
-                      expect(
-                        s,
-                        `${
-                          step.description ? `${step.description}: ` : ""
-                        }segments for: ${user.id}`,
-                      ).toEqual(user.segments);
-                    })
+                    userId: user.id,
+                    workspaceId,
+                  }).then((s) => {
+                    expect(
+                      s,
+                      `${step.description ? `${step.description}: ` : ""
+                      }segments for: ${user.id}`,
+                    ).toEqual(user.segments);
+                  })
                   : null,
               ]);
             }) ?? [];
           const userCountAssertion = step.userCount
             ? (async () => {
-                const userCounts = await getUserCounts(workspaceId);
+              const userCounts = await getUserCounts(workspaceId);
 
-                expect(userCounts, step.description).toEqual({
-                  eventsUserCount: step.userCount,
-                  stateUserCount: step.userCount,
-                  assignmentUserCount: step.userCount,
-                });
-              })()
+              expect(userCounts, step.description).toEqual({
+                eventsUserCount: step.userCount,
+                stateUserCount: step.userCount,
+                assignmentUserCount: step.userCount,
+              });
+            })()
             : null;
           const statesAssertions = step.states
             ? (async () => {
-                const states = await readStates({ workspaceId });
-                const actualTestStates = states.map((s) =>
-                  toTestState(s, userProperties, segments),
-                );
-                for (const expected of step.states ?? []) {
-                  const expectedState =
-                    typeof expected === "function"
-                      ? expected(stepContext)
-                      : expected;
+              const states = await readStates({ workspaceId });
+              const actualTestStates = states.map((s) =>
+                toTestState(s, userProperties, segments),
+              );
+              for (const expected of step.states ?? []) {
+                const expectedState =
+                  typeof expected === "function"
+                    ? expected(stepContext)
+                    : expected;
 
-                  const actualState = actualTestStates.find(
-                    (s) =>
-                      s.userId === expectedState.userId &&
-                      s.name === expectedState.name &&
-                      s.type === expectedState.type &&
-                      s.nodeId === expectedState.nodeId,
-                  );
-                  expect(
-                    actualState,
-                    `${["expected state", step.description]
-                      .filter((s) => !!s)
-                      .join(" - ")}:\n\n${JSON.stringify(
+                const actualState = actualTestStates.find(
+                  (s) =>
+                    s.userId === expectedState.userId &&
+                    s.name === expectedState.name &&
+                    s.type === expectedState.type &&
+                    s.nodeId === expectedState.nodeId,
+                );
+                expect(
+                  actualState,
+                  `${["expected state", step.description]
+                    .filter((s) => !!s)
+                    .join(" - ")}:\n\n${JSON.stringify(
                       expectedState,
                       null,
                       2,
@@ -8021,52 +8020,52 @@ describe("computeProperties", () => {
                       null,
                       2,
                     )}`,
-                  ).not.toBeUndefined();
-                  if (expectedState.lastValue) {
-                    expect(actualState, step.description).toHaveProperty(
-                      "lastValue",
-                      expectedState.lastValue,
-                    );
-                  }
-                  if (expectedState.uniqueCount) {
-                    expect(actualState, step.description).toHaveProperty(
-                      "uniqueCount",
-                      expectedState.uniqueCount,
-                    );
-                  }
-                  if (expectedState.maxEventTime) {
-                    expect(actualState, step.description).toHaveProperty(
-                      "maxEventTime",
-                      expectedState.maxEventTime,
-                    );
-                  }
+                ).not.toBeUndefined();
+                if (expectedState.lastValue) {
+                  expect(actualState, step.description).toHaveProperty(
+                    "lastValue",
+                    expectedState.lastValue,
+                  );
                 }
-              })()
+                if (expectedState.uniqueCount) {
+                  expect(actualState, step.description).toHaveProperty(
+                    "uniqueCount",
+                    expectedState.uniqueCount,
+                  );
+                }
+                if (expectedState.maxEventTime) {
+                  expect(actualState, step.description).toHaveProperty(
+                    "maxEventTime",
+                    expectedState.maxEventTime,
+                  );
+                }
+              }
+            })()
             : null;
           const indexedStatesAssertions = step.indexedStates
             ? (async () => {
-                const indexedStates = await readIndexed({ workspaceId });
-                const actualTestStates = indexedStates.map((s) =>
-                  toTestIndexedState(s, userProperties, segments),
-                );
-                for (const expected of step.indexedStates ?? []) {
-                  const expectedState =
-                    typeof expected === "function"
-                      ? expected(stepContext)
-                      : expected;
+              const indexedStates = await readIndexed({ workspaceId });
+              const actualTestStates = indexedStates.map((s) =>
+                toTestIndexedState(s, userProperties, segments),
+              );
+              for (const expected of step.indexedStates ?? []) {
+                const expectedState =
+                  typeof expected === "function"
+                    ? expected(stepContext)
+                    : expected;
 
-                  const actualState = actualTestStates.find(
-                    (s) =>
-                      s.userId === expectedState.userId &&
-                      s.name === expectedState.name &&
-                      s.type === expectedState.type &&
-                      s.nodeId === expectedState.nodeId,
-                  );
-                  expect(
-                    actualState,
-                    `${["expected indexed state", step.description]
-                      .filter((s) => !!s)
-                      .join(" - ")}:\n\n${JSON.stringify(
+                const actualState = actualTestStates.find(
+                  (s) =>
+                    s.userId === expectedState.userId &&
+                    s.name === expectedState.name &&
+                    s.type === expectedState.type &&
+                    s.nodeId === expectedState.nodeId,
+                );
+                expect(
+                  actualState,
+                  `${["expected indexed state", step.description]
+                    .filter((s) => !!s)
+                    .join(" - ")}:\n\n${JSON.stringify(
                       expectedState,
                       null,
                       2,
@@ -8075,60 +8074,60 @@ describe("computeProperties", () => {
                       null,
                       2,
                     )}`,
-                  ).not.toBeUndefined();
+                ).not.toBeUndefined();
 
-                  expect(actualState, step.description).toHaveProperty(
-                    "indexedValue",
-                    expectedState.indexedValue,
-                  );
-                }
-              })()
+                expect(actualState, step.description).toHaveProperty(
+                  "indexedValue",
+                  expectedState.indexedValue,
+                );
+              }
+            })()
             : null;
           const periodsAssertions = step.periods
             ? (async () => {
-                const periods =
-                  await db().query.computedPropertyPeriod.findMany({
-                    where: eq(
-                      schema.computedPropertyPeriod.workspaceId,
-                      workspaceId,
-                    ),
-                    orderBy: [asc(schema.computedPropertyPeriod.createdAt)],
-                  });
-                const simplifiedPeriods = periods.map((p) => {
-                  const s: TestPeriod = {
-                    to: p.to.getTime() - now,
-                    step: p.step as ComputedPropertyStep,
-                  };
-                  const from = p.from ? p.from.getTime() - now : undefined;
-                  if (from) {
-                    s.from = from;
-                  }
-                  return s;
+              const periods =
+                await db().query.computedPropertyPeriod.findMany({
+                  where: eq(
+                    schema.computedPropertyPeriod.workspaceId,
+                    workspaceId,
+                  ),
+                  orderBy: [asc(schema.computedPropertyPeriod.createdAt)],
                 });
-                expect(simplifiedPeriods, step.description).toEqual(
-                  step.periods,
-                );
-              })()
+              const simplifiedPeriods = periods.map((p) => {
+                const s: TestPeriod = {
+                  to: p.to.getTime() - now,
+                  step: p.step as ComputedPropertyStep,
+                };
+                const from = p.from ? p.from.getTime() - now : undefined;
+                if (from) {
+                  s.from = from;
+                }
+                return s;
+              });
+              expect(simplifiedPeriods, step.description).toEqual(
+                step.periods,
+              );
+            })()
             : null;
           const resolvedSegmentStatesAssertions = step.resolvedSegmentStates
             ? (async () => {
-                const resolvedSegmentStates = await readResolvedSegmentStates({
-                  workspaceId,
-                });
-                const actualTestStates = resolvedSegmentStates.flatMap((s) => {
-                  const resolved = toTestResolvedSegmentState(s, segments);
-                  return resolved ?? [];
-                });
-                for (const expected of step.resolvedSegmentStates ?? []) {
-                  const actualState = actualTestStates.find(
-                    (s) =>
-                      s.userId === expected.userId && s.name === expected.name,
-                  );
-                  expect(
-                    actualState,
-                    `${["expected resolved segment state", step.description]
-                      .filter((s) => !!s)
-                      .join(" - ")}:\n\n${JSON.stringify(
+              const resolvedSegmentStates = await readResolvedSegmentStates({
+                workspaceId,
+              });
+              const actualTestStates = resolvedSegmentStates.flatMap((s) => {
+                const resolved = toTestResolvedSegmentState(s, segments);
+                return resolved ?? [];
+              });
+              for (const expected of step.resolvedSegmentStates ?? []) {
+                const actualState = actualTestStates.find(
+                  (s) =>
+                    s.userId === expected.userId && s.name === expected.name,
+                );
+                expect(
+                  actualState,
+                  `${["expected resolved segment state", step.description]
+                    .filter((s) => !!s)
+                    .join(" - ")}:\n\n${JSON.stringify(
                       expected,
                       null,
                       2,
@@ -8137,22 +8136,22 @@ describe("computeProperties", () => {
                       null,
                       2,
                     )}`,
-                  ).not.toBeUndefined();
+                ).not.toBeUndefined();
 
-                  expect(
-                    actualState,
-                    `${[
-                      "expected resolved segment state to have a different value",
-                      step.description,
-                    ]
-                      .filter((s) => !!s)
-                      .join(" - ")}:\n\n${JSON.stringify(expected, null, 2)}`,
-                  ).toHaveProperty(
-                    "segmentStateValue",
-                    expected.segmentStateValue,
-                  );
-                }
-              })()
+                expect(
+                  actualState,
+                  `${[
+                    "expected resolved segment state to have a different value",
+                    step.description,
+                  ]
+                    .filter((s) => !!s)
+                    .join(" - ")}:\n\n${JSON.stringify(expected, null, 2)}`,
+                ).toHaveProperty(
+                  "segmentStateValue",
+                  expected.segmentStateValue,
+                );
+              }
+            })()
             : null;
 
           // start all work to assert, but then await assertions in the same

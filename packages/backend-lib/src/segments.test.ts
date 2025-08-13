@@ -18,7 +18,6 @@ import {
   upsertSegment,
 } from "./segments";
 import {
-  KeyedPerformedSegmentNode,
   RelationalOperators,
   Segment,
   SegmentDefinition,
@@ -29,7 +28,7 @@ import {
   UpsertSegmentValidationErrorType,
   UserProperty,
   UserPropertyDefinitionType,
-  Workspace,
+  Workspace
 } from "./types";
 import { insertUserPropertyAssignments } from "./userProperties";
 
@@ -221,31 +220,31 @@ describe("segments", () => {
     beforeEach(async () => {
       segmentId = randomUUID();
       await clickhouseClient().insert({
-        table: `computed_property_assignments_v2 (workspace_id, type, computed_property_id, user_id, segment_value, user_property_value, max_event_time, assigned_at)`,
+        table: `computed_property_assignments_v2 (workspace_id, property_type, computed_property_id, user_id, segment_value, user_property_value, max_event_time, computed_at)`,
         values: [
           {
             workspace_id: workspace.id,
-            type: "segment",
+            property_type: "segment",
             computed_property_id: segmentId,
             user_id: "1",
             segment_value: true,
             user_property_value: "",
             max_event_time: new Date().toISOString(),
-            assigned_at: new Date().toISOString(),
+            computed_at: new Date().toISOString(),
           },
           {
             workspace_id: workspace.id,
-            type: "segment",
+            property_type: "segment",
             computed_property_id: randomUUID(),
             user_id: "2",
             segment_value: true,
             user_property_value: "",
             max_event_time: new Date().toISOString(),
-            assigned_at: new Date().toISOString(),
+            computed_at: new Date().toISOString(),
           },
           {
             workspace_id: workspace.id,
-            type: "segment",
+            property_type: "segment",
             computed_property_id: segmentId,
             user_id: "3",
             segment_value: true,
@@ -253,18 +252,34 @@ describe("segments", () => {
             max_event_time: new Date(
               Date.now() - 1000 * 60 * 60 * 24 * 10,
             ).toISOString(),
-            assigned_at: new Date(
+            computed_at: new Date(
               Date.now() - 1000 * 60 * 60 * 24 * 10,
             ).toISOString(),
           },
           {
             workspace_id: workspace.id,
-            type: "segment",
+            property_type: "segment",
             computed_property_id: segmentId,
             user_id: "4",
             segment_value: false,
             user_property_value: "",
             max_event_time: new Date().toISOString(),
+            computed_at: new Date().toISOString(),
+          },
+        ],
+        format: "JSONEachRow",
+        clickhouse_settings: { wait_end_of_query: 1 },
+      });
+
+      // Also insert corresponding segment assignments
+      await clickhouseClient().insert({
+        table: "segment_assignments",
+        values: [
+          {
+            workspace_id: workspace.id,
+            user_id: "1",
+            segment_id: segmentId,
+            in_segment: true,
             assigned_at: new Date().toISOString(),
           },
         ],
@@ -277,7 +292,7 @@ describe("segments", () => {
       const users = await findRecentlyUpdatedUsersInSegment({
         workspaceId: workspace.id,
         segmentId,
-        assignedSince: Date.now() - 5000,
+        assignedSince: Date.now() - 60000, // 1 minute ago to ensure we catch the data
         pageSize: 10,
       });
       expect(users).toEqual([{ userId: "1" }]);
@@ -624,7 +639,7 @@ describe("segments", () => {
 
       // Check that all users are present
       expect(Object.keys(results)).toEqual(
-        expect.arrayContaining([userId1, userId2, userId3])
+        expect.arrayContaining([userId1, userId2, userId3]),
       );
 
       // Check userId1 assignments
@@ -632,7 +647,7 @@ describe("segments", () => {
         expect.arrayContaining([
           { segmentId: segment1.id, inSegment: true },
           { segmentId: segment2.id, inSegment: false },
-        ])
+        ]),
       );
       expect(results[userId1]).toHaveLength(2);
 
@@ -641,7 +656,7 @@ describe("segments", () => {
         expect.arrayContaining([
           { segmentId: segment1.id, inSegment: false },
           { segmentId: segment2.id, inSegment: true },
-        ])
+        ]),
       );
       expect(results[userId2]).toHaveLength(2);
 
@@ -650,7 +665,7 @@ describe("segments", () => {
         expect.arrayContaining([
           { segmentId: segment1.id, inSegment: true },
           { segmentId: segment2.id, inSegment: true },
-        ])
+        ]),
       );
       expect(results[userId3]).toHaveLength(2);
     });

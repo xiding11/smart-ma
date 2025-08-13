@@ -14,15 +14,10 @@ import { err, ok, Result } from "neverthrow";
 import { PostgresError } from "pg-error-enum";
 import { validate as validateUuid } from "uuid";
 
-import {
-  clickhouseClient,
-  ClickHouseQueryBuilder,
-  query as chQuery,
-} from "./clickhouse";
-import { assignmentSequentialConsistency } from "./config";
 import { db, QueryError, queryResult, upsert } from "./db";
 import { userProperty as dbUserProperty } from "./db/schema";
 import logger from "./logger";
+import { query as srQuery } from "./starrocks";
 import {
   EnrichedUserProperty,
   GroupChildrenUserPropertyDefinitions,
@@ -348,10 +343,10 @@ function transformAssignmentValue({
 }): JSONValue {
   const contextAssignment = context
     ? getAssignmentOverride({
-        definition,
-        context,
-        userPropertyId,
-      })
+      definition,
+      context,
+      userPropertyId,
+    })
     : null;
   let transformed: JSONValue = null;
   if (contextAssignment !== null) {
@@ -373,11 +368,6 @@ function transformAssignmentValue({
     }
   }
   return transformed;
-}
-
-interface ClickhouseUserPropertyAssignment {
-  computed_property_id: string;
-  last_value: string;
 }
 
 export interface FindAllUserPropertyAssignmentsProps {
@@ -406,34 +396,24 @@ async function findAllUserPropertyAssignmentsComponents({
   const where = and(...conditions);
   const userProperties = await db().select().from(dbUserProperty).where(where);
 
-  const qb = new ClickHouseQueryBuilder();
+  // StarRocks primary key model allows direct query instead of argMax aggregation
   const query = `
-    select
-      computed_property_id,
-      argMax(user_property_value, assigned_at) as last_value
-    from computed_property_assignments_v2
-    where
-      workspace_id = ${qb.addQueryValue(workspaceId, "String")}
-      and user_id = ${qb.addQueryValue(userId, "String")}
-      and type = 'user_property'
-      and computed_property_id in (${qb.addQueryValue(
-        userProperties.map((up) => up.id),
-        "Array(String)",
-      )})
-    group by computed_property_id
-    having last_value != ''
+    SELECT property_key, property_value
+    FROM user_properties
+    WHERE workspace_id = ? AND user_id = ? AND property_key IN (${userProperties.map(() => "?").join(", ")})
   `;
-  const result = await chQuery({
+
+  const params = [workspaceId, userId, ...userProperties.map((up) => up.id)];
+  const rows = await srQuery<{ property_key: string; property_value: string }>(
     query,
-    query_params: qb.getQueries(),
-    clickhouse_settings: {
-      select_sequential_consistency: assignmentSequentialConsistency(),
-    },
-  });
-  const rows = await result.json<ClickhouseUserPropertyAssignment>();
+    params,
+  );
+
   const chAssignmentMap = new Map<string, string>();
   for (const row of rows) {
-    chAssignmentMap.set(row.computed_property_id, row.last_value);
+    if (row.property_value && row.property_value !== "") {
+      chAssignmentMap.set(row.property_key, row.property_value);
+    }
   }
   return {
     userProperties,
@@ -509,51 +489,38 @@ export async function findAllUserPropertyAssignmentsForWorkspace({
   const where = and(...conditions);
   const userProperties = await db().select().from(dbUserProperty).where(where);
 
-  const qb = new ClickHouseQueryBuilder();
+  // StarRocks primary key model allows direct query instead of argMax aggregation
   const query = `
-    select
-      computed_property_id,
-      user_id,
-      argMax(user_property_value, assigned_at) as last_value
-    from computed_property_assignments_v2
-    where
-      workspace_id = ${qb.addQueryValue(workspaceId, "String")}
-      and type = 'user_property'
-      and computed_property_id in (${qb.addQueryValue(
-        userProperties.map((up) => up.id),
-        "Array(String)",
-      )})
-    group by computed_property_id, user_id
-    having last_value != ''
+    SELECT property_key, user_id, property_value
+    FROM user_properties
+    WHERE workspace_id = ? AND property_key IN (${userProperties.map(() => "?").join(", ")})
   `;
-  const result = await chQuery({
-    query,
-    query_params: qb.getQueries(),
-    clickhouse_settings: {
-      select_sequential_consistency: assignmentSequentialConsistency(),
-    },
-  });
-  const rows = await result.json<{
-    computed_property_id: string;
+
+  const params = [workspaceId, ...userProperties.map((up) => up.id)];
+  const rows = await srQuery<{
+    property_key: string;
     user_id: string;
-    last_value: string;
-  }>();
+    property_value: string;
+  }>(query, params);
+
   const chAssignmentMap = new Map<
     string,
     { userId: string; value: string }[]
   >();
 
   for (const row of rows) {
-    const existing = chAssignmentMap.get(row.computed_property_id);
-    if (existing) {
-      existing.push({
-        userId: row.user_id,
-        value: row.last_value,
-      });
-    } else {
-      chAssignmentMap.set(row.computed_property_id, [
-        { userId: row.user_id, value: row.last_value },
-      ]);
+    if (row.property_value && row.property_value !== "") {
+      const existing = chAssignmentMap.get(row.property_key);
+      if (existing) {
+        existing.push({
+          userId: row.user_id,
+          value: row.property_value,
+        });
+      } else {
+        chAssignmentMap.set(row.property_key, [
+          { userId: row.user_id, value: row.property_value },
+        ]);
+      }
     }
   }
 
@@ -636,10 +603,10 @@ export async function findAllUserPropertyAssignmentsById({
     const definition = definitionResult.value;
     const contextAssignment = context
       ? getAssignmentOverride({
-          definition,
-          context,
-          userPropertyId: userProperty.id,
-        })
+        definition,
+        context,
+        userPropertyId: userProperty.id,
+      })
       : null;
     if (contextAssignment !== null) {
       combinedAssignments[userProperty.id] = contextAssignment;
@@ -674,8 +641,8 @@ export async function upsertUserProperty(
     // should only be used for testing, not exposed to client
     skipProtectedCheck?: boolean;
   } = {
-    skipProtectedCheck: false,
-  },
+      skipProtectedCheck: false,
+    },
 ): Promise<Result<SavedUserPropertyResource, UpsertUserPropertyError>> {
   const {
     id,
@@ -815,29 +782,32 @@ export async function upsertUserProperty(
 }
 
 /**
- * Insert user property assignments into the computed_property_assignments table
- * for testing. Should never be used in production.
+ * Insert user property assignments into the user_properties table.
+ * Uses StarRocks primary key model for automatic UPSERT.
  *
  * @param rawAssignments - An array of raw assignments to insert.
  */
 export async function insertUserPropertyAssignments(
   rawAssignments: UserPropertyBulkUpsertItem[],
 ) {
-  const client = clickhouseClient();
-  const assignments = rawAssignments.map((assignment) => ({
-    workspace_id: assignment.workspaceId,
-    type: "user_property",
-    user_id: assignment.userId,
-    computed_property_id: assignment.userPropertyId,
-    user_property_value: assignment.value,
-    segment_value: false,
-  }));
-  await client.insert({
-    table: "computed_property_assignments_v2",
-    values: assignments,
-    format: "JSONEachRow",
-    clickhouse_settings: { wait_end_of_query: 1 },
-  });
+  if (rawAssignments.length === 0) return;
+
+  // StarRocks primary key model with automatic UPSERT
+  const query = `
+    INSERT INTO user_properties 
+    (workspace_id, user_id, property_key, property_value, updated_at)
+    VALUES ${rawAssignments.map(() => "(?, ?, ?, ?, ?)").join(", ")}
+  `;
+
+  const params = rawAssignments.flatMap((assignment) => [
+    assignment.workspaceId,
+    assignment.userId,
+    assignment.userPropertyId,
+    assignment.value,
+    new Date(),
+  ]);
+
+  await srQuery(query, params);
 }
 
 export async function findUserIdsByUserPropertyValue({
@@ -862,26 +832,19 @@ export async function findUserIdsByUserPropertyValue({
   if (!userProperty) {
     return null;
   }
-  const qb = new ClickHouseQueryBuilder();
+
+  // StarRocks primary key model allows direct query instead of argMax aggregation
   const query = `
-    select
-      user_id,
-      argMax(user_property_value, assigned_at) as latest_user_property_value
-    from computed_property_assignments_v2
-    where
-      workspace_id = ${qb.addQueryValue(workspaceId, "String")}
-      and type = 'user_property'
-      and computed_property_id = ${qb.addQueryValue(userProperty.id, "String")}
-    group by user_id
-    having latest_user_property_value = ${qb.addQueryValue(value, "String")}
+    SELECT user_id
+    FROM user_properties
+    WHERE workspace_id = ? AND property_key = ? AND property_value = ?
   `;
-  const result = await chQuery({
-    query,
-    query_params: qb.getQueries(),
-    clickhouse_settings: {
-      select_sequential_consistency: assignmentSequentialConsistency(),
-    },
-  });
-  const rows = await result.json<{ user_id: string }>();
+
+  const rows = await srQuery<{ user_id: string }>(query, [
+    workspaceId,
+    userProperty.id,
+    value,
+  ]);
+
   return rows.map((row) => row.user_id);
 }

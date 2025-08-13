@@ -7,19 +7,19 @@ import {
 } from "isomorphic-lib/src/resultHandling/schemaValidation";
 import { assertUnreachable } from "isomorphic-lib/src/typeAssertions";
 import {
-  filter as rFilter,
   groupBy,
   join,
   map,
   omit,
   pipe,
+  filter as rFilter,
   values,
 } from "remeda";
 
 import {
+  query as chQuery,
   clickhouseClient,
   ClickHouseQueryBuilder,
-  query as chQuery,
   streamClickhouseQuery,
 } from "./clickhouse";
 import logger from "./logger";
@@ -146,12 +146,12 @@ export async function getDeliveryBody({
   const conditions: string[] = [];
 
   if (typeof rest.triggeringMessageId === "string") {
-    triggeringMessageIdClause = `JSONExtractString(properties, 'triggeringMessageId') = ${qb.addQueryValue(
+    triggeringMessageIdClause = `GET_JSON_STRING(properties, '$.triggeringMessageId') = ${qb.addQueryValue(
       rest.triggeringMessageId,
       "String",
     )}`;
     if (typeof rest.templateId === "string") {
-      templateClause = `JSONExtractString(properties, 'templateId') = ${qb.addQueryValue(
+      templateClause = `GET_JSON_STRING(properties, '$.templateId') = ${qb.addQueryValue(
         rest.templateId,
         "String",
       )}`;
@@ -173,11 +173,11 @@ export async function getDeliveryBody({
     typeof rest.journeyId === "string" &&
     typeof rest.templateId === "string"
   ) {
-    journeyClause = `JSONExtractString(properties, 'journeyId') = ${qb.addQueryValue(
+    journeyClause = `GET_JSON_STRING(properties, '$.journeyId') = ${qb.addQueryValue(
       rest.journeyId,
       "String",
     )}`;
-    templateClause = `JSONExtractString(properties, 'templateId') = ${qb.addQueryValue(
+    templateClause = `GET_JSON_STRING(properties, '$.templateId') = ${qb.addQueryValue(
       rest.templateId,
       "String",
     )}`;
@@ -204,7 +204,7 @@ export async function getDeliveryBody({
     query_params: qb.getQueries(),
     format: "JSONEachRow",
   });
-  const results = await result.json();
+  const results = await result.json<{ properties: string }[]>();
   const delivery = results[0] as { properties: string } | undefined;
   if (!delivery) {
     return null;
@@ -253,16 +253,16 @@ export async function searchDeliveries({
   const workspaceIdParam = queryBuilder.addQueryValue(workspaceId, "String");
   const eventList = queryBuilder.addQueryValue(EmailEventList, "Array(String)");
   const journeyIdClause = journeyId
-    ? `AND JSONExtractString(properties, 'journeyId') = ${queryBuilder.addQueryValue(
-        journeyId,
-        "String",
-      )}`
+    ? `AND GET_JSON_STRING(properties, '$.journeyId') = ${queryBuilder.addQueryValue(
+      journeyId,
+      "String",
+    )}`
     : "";
   const broadcastIdClause = broadcastId
-    ? `AND JSONExtractString(properties, 'broadcastId') = ${queryBuilder.addQueryValue(
-        broadcastId,
-        "String",
-      )}`
+    ? `AND GET_JSON_STRING(properties, '$.broadcastId') = ${queryBuilder.addQueryValue(
+      broadcastId,
+      "String",
+    )}`
     : "";
   let userIdClause = "";
   if (userId) {
@@ -280,33 +280,33 @@ export async function searchDeliveries({
   }
   const channelClause = channels
     ? `AND JSON_VALUE(properties, '$.variant.type') IN ${queryBuilder.addQueryValue(
-        channels,
-        "Array(String)",
-      )}`
+      channels,
+      "Array(String)",
+    )}`
     : "";
   const toClause = to
     ? `AND JSON_VALUE(properties, '$.variant.to') IN ${queryBuilder.addQueryValue(
-        to,
-        "Array(String)",
-      )}`
+      to,
+      "Array(String)",
+    )}`
     : "";
   const fromClause = from
     ? `AND JSON_VALUE(properties, '$.variant.from') IN ${queryBuilder.addQueryValue(
-        from,
-        "Array(String)",
-      )}`
+      from,
+      "Array(String)",
+    )}`
     : "";
   const templateIdClause = templateIds
     ? `AND JSON_VALUE(properties, '$.templateId') IN ${queryBuilder.addQueryValue(
-        templateIds,
-        "Array(String)",
-      )}`
+      templateIds,
+      "Array(String)",
+    )}`
     : "";
   const statusClause = statuses
     ? `AND last_event IN ${queryBuilder.addQueryValue(
-        statuses,
-        "Array(String)",
-      )}`
+      statuses,
+      "Array(String)",
+    )}`
     : "";
   const startDateClause = startDate
     ? `AND processing_time >= parseDateTimeBestEffort(${queryBuilder.addQueryValue(startDate, "String")}, 'UTC')`
@@ -375,17 +375,17 @@ export async function searchDeliveries({
             return null; // Return null for invalid type
           }
 
-          const stringCheck = `(JSONType(triggering_events.properties, ${keyParam}) = 34 AND JSONExtractString(triggering_events.properties, ${keyParam}) = ${valueParam})`;
-          const numberCheck = `(JSONType(triggering_events.properties, ${keyParam}) = 105 AND JSONExtractInt(triggering_events.properties, ${keyParam}) = ${valueParam})`;
+          const stringCheck = `(JSON_TYPE(triggering_events.properties, ${keyParam}) = 'STRING' AND GET_JSON_STRING(triggering_events.properties, ${keyParam}) = ${valueParam})`;
+          const numberCheck = `(JSON_TYPE(triggering_events.properties, ${keyParam}) = 'INT' AND CAST(JSON_QUERY(triggering_events.properties, ${keyParam}) AS INT) = ${valueParam})`;
 
           // Initialize to null for consistency, although it will always be set below.
           let arrayCheck: string;
           if (valueType === "String") {
-            const typedArrayExtract = `JSONExtract(triggering_events.properties, ${keyParam}, 'Array(String)')`;
-            arrayCheck = `(JSONType(triggering_events.properties, ${keyParam}) = 91 AND has(${typedArrayExtract}, ${valueParam}))`;
+            const typedArrayExtract = `JSON_QUERY(triggering_events.properties, ${keyParam})`;
+            arrayCheck = `(JSON_TYPE(triggering_events.properties, ${keyParam}) = 'ARRAY' AND JSON_EXISTS(${typedArrayExtract}, CONCAT('$[*] ? (@ == "', ${valueParam}, '")')))`;
           } else if (valueType === "Int64") {
-            const typedArrayExtractInt = `JSONExtract(triggering_events.properties, ${keyParam}, 'Array(Int64)')`;
-            arrayCheck = `(JSONType(triggering_events.properties, ${keyParam}) = 91 AND has(${typedArrayExtractInt}, ${valueParam}))`;
+            const typedArrayExtractInt = `JSON_QUERY(triggering_events.properties, ${keyParam})`;
+            arrayCheck = `(JSON_TYPE(triggering_events.properties, ${keyParam}) = 'ARRAY' AND JSON_EXISTS(${typedArrayExtractInt}, CONCAT('$[*] ? (@ == ', ${valueParam}, ')')))`;
           } else {
             logger().error(
               { key, value, valueType, workspaceId },
@@ -453,17 +453,17 @@ export async function searchDeliveries({
             return null; // Return null for invalid type
           }
 
-          const stringCheck = `(JSONType(inner_grouped.context, ${keyParam}) = 34 AND JSONExtractString(inner_grouped.context, ${keyParam}) = ${valueParam})`;
-          const numberCheck = `(JSONType(inner_grouped.context, ${keyParam}) = 105 AND JSONExtractInt(inner_grouped.context, ${keyParam}) = ${valueParam})`;
+          const stringCheck = `(JSON_TYPE(inner_grouped.context, ${keyParam}) = 'STRING' AND GET_JSON_STRING(inner_grouped.context, ${keyParam}) = ${valueParam})`;
+          const numberCheck = `(JSON_TYPE(inner_grouped.context, ${keyParam}) = 'INT' AND CAST(JSON_QUERY(inner_grouped.context, ${keyParam}) AS INT) = ${valueParam})`;
 
           // Initialize to null for consistency, although it will always be set below.
           let arrayCheck: string;
           if (valueType === "String") {
-            const typedArrayExtract = `JSONExtract(inner_grouped.context, ${keyParam}, 'Array(String)')`;
-            arrayCheck = `(JSONType(inner_grouped.context, ${keyParam}) = 91 AND has(${typedArrayExtract}, ${valueParam}))`;
+            const typedArrayExtract = `JSON_QUERY(inner_grouped.context, ${keyParam})`;
+            arrayCheck = `(JSON_TYPE(inner_grouped.context, ${keyParam}) = 'ARRAY' AND JSON_EXISTS(${typedArrayExtract}, CONCAT('$[*] ? (@ == "', ${valueParam}, '")')))`;
           } else if (valueType === "Int64") {
-            const typedArrayExtractInt = `JSONExtract(inner_grouped.context, ${keyParam}, 'Array(Int64)')`;
-            arrayCheck = `(JSONType(inner_grouped.context, ${keyParam}) = 91 AND has(${typedArrayExtractInt}, ${valueParam}))`;
+            const typedArrayExtractInt = `JSON_QUERY(inner_grouped.context, ${keyParam})`;
+            arrayCheck = `(JSON_TYPE(inner_grouped.context, ${keyParam}) = 'ARRAY' AND JSON_EXISTS(${typedArrayExtractInt}, CONCAT('$[*] ? (@ == ', ${valueParam}, ')')))`;
           } else {
             logger().error(
               { key, value, valueType, workspaceId },
@@ -562,27 +562,27 @@ export async function searchDeliveries({
       inner_grouped.is_anonymous
     FROM (
         SELECT
-          argMax(event, event_time) last_event,
-          anyIf(properties, properties != '') properties,
-          anyIf(context, context != '') context,
+          FIRST_VALUE(event ORDER BY event_time DESC) last_event,
+          MAX(CASE WHEN properties != '' THEN properties END) properties,
+          MAX(CASE WHEN context != '' THEN context END) context,
           max(event_time) updated_at,
           min(event_time) sent_at,
           user_or_anonymous_id,
           origin_message_id,
-          any(triggering_message_id) as triggering_message_id,
+          MAX(triggering_message_id) as triggering_message_id,
           workspace_id,
           is_anonymous
         FROM (
           SELECT
             uev.workspace_id,
             uev.user_or_anonymous_id,
-            if(uev.event = 'DFInternalMessageSent', JSONExtractString(uev.message_raw, 'properties'), '') properties,
-            if(uev.event = 'DFInternalMessageSent', JSONExtractString(uev.message_raw, 'context'), '') context,
+            if(uev.event = 'DFInternalMessageSent', GET_JSON_STRING(uev.message_raw, '$.properties'), '') properties,
+            if(uev.event = 'DFInternalMessageSent', GET_JSON_STRING(uev.message_raw, '$.context'), '') context,
             uev.event,
             uev.event_time,
-            if(uev.event = '${InternalEventType.MessageSent}', uev.message_id, JSON_VALUE(uev.properties, '$.messageId')) origin_message_id,
-            if(uev.event = '${InternalEventType.MessageSent}', JSON_VALUE(uev.message_raw, '$.properties.triggeringMessageId'), '') triggering_message_id,
-            JSONExtractBool(uev.message_raw, 'context', 'hidden') as hidden,
+            if(uev.event = '${InternalEventType.MessageSent}', uev.message_id, GET_JSON_STRING(uev.properties, '$.messageId')) origin_message_id,
+            if(uev.event = '${InternalEventType.MessageSent}', GET_JSON_STRING(uev.message_raw, '$.properties.triggeringMessageId'), '') triggering_message_id,
+            CAST(GET_JSON_STRING(uev.message_raw, '$.context.hidden') AS BOOLEAN) as hidden,
             uev.anonymous_id != '' as is_anonymous
           FROM user_events_v2 AS uev
           WHERE
@@ -606,18 +606,17 @@ export async function searchDeliveries({
           ${userIdClause}
           ${statusClause}
     ) AS inner_grouped
-    ${
-      triggeringProperties &&
+    ${triggeringProperties &&
       triggeringProperties.length > 0 &&
       triggeringPropertiesClause !== "1=0"
-        ? `LEFT JOIN (
+      ? `LEFT JOIN (
       SELECT
         message_id,
         properties
       FROM user_events_v2
       WHERE workspace_id = ${workspaceIdParam}
     ) AS triggering_events ON inner_grouped.triggering_message_id = triggering_events.message_id`
-        : ""
+      : ""
     }
     ${finalWhereClause}
     ORDER BY ${sortByClause}

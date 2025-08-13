@@ -9,13 +9,6 @@ import { fileUserPropertyToPerformed } from "isomorphic-lib/src/userProperties";
 import pLimit from "p-limit";
 import { v5 as uuidv5, validate as validateUuid } from "uuid";
 
-import {
-  ClickHouseQueryBuilder,
-  command,
-  createClickhouseClient,
-  getChCompatibleUuid,
-  query as chQuery,
-} from "../clickhouse";
 import config from "../config";
 import { HUBSPOT_INTEGRATION } from "../constants";
 import { startHubspotUserIntegrationWorkflow } from "../integrations/hubspot/signalUtils";
@@ -27,6 +20,12 @@ import {
 } from "../journeys/userWorkflow";
 import logger from "../logger";
 import { getMeter, withSpan, withSpanSync } from "../openTelemetry";
+import {
+  command,
+  getChCompatibleUuid,
+  query as srQuery,
+  StarRocksQueryBuilder
+} from "../starrocks";
 import { getContext } from "../temporal/activity";
 import {
   BroadcastSegmentNode,
@@ -60,7 +59,7 @@ import {
   UserPropertyDefinitionType,
   UserPropertyOperatorType,
 } from "../types";
-import { insertProcessedComputedProperties } from "../userEvents/clickhouse";
+import { insertProcessedComputedProperties } from "../userEvents/starrocks";
 import {
   createPeriods,
   getPeriodsByComputedPropertyId,
@@ -128,7 +127,7 @@ function getPrefixCondition({
 }: {
   column: string;
   value: string;
-  qb: ClickHouseQueryBuilder;
+  qb: StarRocksQueryBuilder;
 }): string | null {
   if (value.length === 0 || value === "*") {
     return null;
@@ -463,7 +462,7 @@ function buildRecentUpdateSegmentQuery({
   periodBound?: number;
   stateId: string;
   expression: string;
-  qb: ClickHouseQueryBuilder;
+  qb: StarRocksQueryBuilder;
 }): string {
   const nowSeconds = now / 1000;
   const lowerBoundClause = getLowerBoundClause(periodBound);
@@ -523,7 +522,7 @@ function segmentToResolvedState({
   now: number;
   node: SegmentNode;
   periodBound?: number;
-  qb: ClickHouseQueryBuilder;
+  qb: StarRocksQueryBuilder;
   idUserProperty?: SavedUserPropertyResource;
 }): string[] {
   const nowSeconds = now / 1000;
@@ -626,8 +625,8 @@ function segmentToResolvedState({
           and cps_performed.state_id = ${stateIdParam}
           and cps_performed.event_time <= toDateTime64(${nowSeconds}, 3)
           and cps_performed.event_time >= toDateTime64(${Math.round(
-            Math.max(nowSeconds - node.withinSeconds, 0),
-          )}, 3)
+          Math.max(nowSeconds - node.withinSeconds, 0),
+        )}, 3)
         `;
 
         const expiredQuery = `
@@ -1327,7 +1326,7 @@ function segmentToResolvedState({
           const operatorType = property.operator.type;
           const reference =
             i === 0
-              ? `(JSONExtract(argMaxMerge(last_value), 'Array(String)') as ${varName})`
+              ? `(CAST(GET_JSON_STRING(argMaxMerge(last_value), '$') AS ARRAY<STRING>) as ${varName})`
               : varName;
           const indexedReference = `${reference}[${i + 1}]`;
 
@@ -1490,7 +1489,7 @@ function resolvedSegmentToAssignment({
 }: {
   segment: SavedSegmentResource;
   node: SegmentNode;
-  qb: ClickHouseQueryBuilder;
+  qb: StarRocksQueryBuilder;
 }): AssignedSegmentConfig {
   const stateId = segmentNodeStateId(segment, node.id);
   if (!stateId) {
@@ -1651,7 +1650,7 @@ function toJsonPathParamCh({
   qb,
 }: {
   path: string;
-  qb: ClickHouseQueryBuilder;
+  qb: StarRocksQueryBuilder;
 }): string | null {
   const normalizedPath = toJsonPathParam({ path });
   if (normalizedPath.isErr()) {
@@ -1680,7 +1679,7 @@ export function segmentNodeToStateSubQuery({
 }: {
   segment: SavedSegmentResource;
   node: SegmentNode;
-  qb: ClickHouseQueryBuilder;
+  qb: StarRocksQueryBuilder;
 }): SubQueryData[] {
   switch (node.type) {
     case SegmentNodeType.Trait: {
@@ -2037,7 +2036,7 @@ function leafUserPropertyToSubQuery({
   userProperty: SavedUserPropertyResource;
   child: LeafUserPropertyDefinition;
   excludeNulls?: boolean;
-  qb: ClickHouseQueryBuilder;
+  qb: StarRocksQueryBuilder;
 }): SubQueryData | null {
   switch (child.type) {
     case UserPropertyDefinitionType.Trait: {
@@ -2159,7 +2158,7 @@ function groupedUserPropertyToSubQuery({
   userProperty: SavedUserPropertyResource;
   node: GroupChildrenUserPropertyDefinitions;
   group: GroupUserPropertyDefinition;
-  qb: ClickHouseQueryBuilder;
+  qb: StarRocksQueryBuilder;
   excludeNulls?: boolean;
 }): SubQueryData[] {
   switch (node.type) {
@@ -2240,7 +2239,7 @@ function userPropertyToSubQuery({
   qb,
 }: {
   userProperty: SavedUserPropertyResource;
-  qb: ClickHouseQueryBuilder;
+  qb: StarRocksQueryBuilder;
 }): SubQueryData[] {
   const stateId = userPropertyStateId(userProperty);
   if (!stateId) {
@@ -2380,7 +2379,7 @@ function assignStandardUserPropertiesQuery({
 }: {
   workspaceId: string;
   now: number;
-  qb: ClickHouseQueryBuilder;
+  qb: StarRocksQueryBuilder;
   periodBound?: number;
   userPropertyId: string;
   config: StandardUserPropertyAssignmentConfig;
@@ -2477,7 +2476,7 @@ function assignPerformedManyUserPropertiesQuery({
 }: {
   workspaceId: string;
   now: number;
-  qb: ClickHouseQueryBuilder;
+  qb: StarRocksQueryBuilder;
   periodBound?: number;
   userPropertyId: string;
   config: PerformedManyUserPropertyAssignmentConfig;
@@ -2571,7 +2570,7 @@ function assignUserPropertiesQuery({
 }: {
   workspaceId: string;
   now: number;
-  qb: ClickHouseQueryBuilder;
+  qb: StarRocksQueryBuilder;
   periodBound?: number;
   userPropertyId: string;
   config: UserPropertyAssignmentConfig;
@@ -2607,7 +2606,7 @@ function leafUserPropertyToAssignment({
 }: {
   userProperty: SavedUserPropertyResource;
   child: LeafUserPropertyDefinition;
-  qb: ClickHouseQueryBuilder;
+  qb: StarRocksQueryBuilder;
 }): StandardUserPropertyAssignmentConfig | null {
   switch (child.type) {
     case UserPropertyDefinitionType.Trait: {
@@ -2666,7 +2665,7 @@ function groupedUserPropertyToAssignment({
   userProperty: SavedUserPropertyResource;
   node: GroupChildrenUserPropertyDefinitions;
   group: GroupUserPropertyDefinition;
-  qb: ClickHouseQueryBuilder;
+  qb: StarRocksQueryBuilder;
 }): StandardUserPropertyAssignmentConfig | null {
   switch (node.type) {
     case UserPropertyDefinitionType.AnyOf: {
@@ -2749,7 +2748,7 @@ function userPropertyToAssignment({
   qb,
 }: {
   userProperty: SavedUserPropertyResource;
-  qb: ClickHouseQueryBuilder;
+  qb: StarRocksQueryBuilder;
 }): UserPropertyAssignmentConfig | null {
   switch (userProperty.definition.type) {
     case UserPropertyDefinitionType.Trait: {
@@ -2860,7 +2859,7 @@ export async function computeState({
   return withSpan({ name: "compute-state" }, async (span) => {
     span.setAttribute("workspaceId", workspaceId);
 
-    const qb = new ClickHouseQueryBuilder();
+    const qb = new StarRocksQueryBuilder();
     let subQueryData: FullSubQueryData[] = [];
 
     for (const segment of segments) {
@@ -2922,9 +2921,6 @@ export async function computeState({
 
     const nowSeconds = now / 1000;
     const workspaceIdClause = qb.addQueryValue(workspaceId, "String");
-    const clickhouseClient = createClickhouseClient({
-      requestTimeout: config().clickhouseComputePropertiesRequestTimeout,
-    });
 
     const queries = Array.from(subQueriesWithPeriods.entries()).flatMap(
       ([period, periodSubQueries]) => {
@@ -2985,21 +2981,7 @@ export async function computeState({
               ue.event_time
           `;
 
-          await command(
-            {
-              query,
-              query_params: qb.getQueries(),
-              clickhouse_settings: {
-                wait_end_of_query: 1,
-                function_json_value_return_type_allow_complex: 1,
-                max_execution_time:
-                  config().clickhouseComputePropertiesMaxExecutionTime,
-              },
-            },
-            {
-              clickhouseClient,
-            },
-          );
+          await command(query, Object.values(qb.getQueries()));
         });
       },
     );
@@ -3018,45 +3000,18 @@ export async function computeState({
 
 interface AssignmentQueryGroup {
   queries: (string | string[])[];
-  qb: ClickHouseQueryBuilder;
+  qb: StarRocksQueryBuilder;
 }
 
-async function execAssignmentQueryGroup(
-  group: AssignmentQueryGroup,
-  clickhouseClient: ReturnType<typeof createClickhouseClient>,
-) {
+async function execAssignmentQueryGroup(group: AssignmentQueryGroup) {
   const { queries, qb } = group;
   for (const query of queries) {
     if (Array.isArray(query)) {
       await Promise.all(
-        query.map((q) =>
-          command(
-            {
-              query: q,
-              query_params: qb.getQueries(),
-              clickhouse_settings: {
-                wait_end_of_query: 1,
-                max_execution_time:
-                  config().clickhouseComputePropertiesMaxExecutionTime,
-              },
-            },
-            { clickhouseClient },
-          ),
-        ),
+        query.map((q) => command(q, Object.values(qb.getQueries()))),
       );
     } else {
-      await command(
-        {
-          query,
-          query_params: qb.getQueries(),
-          clickhouse_settings: {
-            wait_end_of_query: 1,
-            max_execution_time:
-              config().clickhouseComputePropertiesMaxExecutionTime,
-          },
-        },
-        { clickhouseClient },
-      );
+      await command(query, Object.values(qb.getQueries()));
     }
   }
 }
@@ -3080,9 +3035,6 @@ export async function computeAssignments({
     const idUserProperty = userProperties.find(
       (up) => up.definition.type === UserPropertyDefinitionType.Id,
     );
-    const clickhouseClient = createClickhouseClient({
-      requestTimeout: config().clickhouseComputePropertiesRequestTimeout,
-    });
 
     for (const segment of segments) {
       withSpanSync({ name: "compute-segment-assignments" }, (spanS) => {
@@ -3095,7 +3047,7 @@ export async function computeAssignments({
           version,
         });
         const periodBound = period?.maxTo.getTime();
-        const qb = new ClickHouseQueryBuilder();
+        const qb = new StarRocksQueryBuilder();
 
         const nowSeconds = now / 1000;
 
@@ -3228,14 +3180,14 @@ export async function computeAssignments({
             user_id,
             multiIf(
               ${indexedConfig
-                .map(
-                  ({ stateId, expression }) =>
-                    `state_id == ${qb.addQueryValue(
-                      stateId,
-                      "String",
-                    )}, ${expression}`,
-                )
-                .join(",")},
+              .map(
+                ({ stateId, expression }) =>
+                  `state_id == ${qb.addQueryValue(
+                    stateId,
+                    "String",
+                  )}, ${expression}`,
+              )
+              .join(",")},
               0
             ) indexed_value
           from computed_property_state_v2
@@ -3244,9 +3196,9 @@ export async function computeAssignments({
             and type = 'segment'
             and computed_property_id = ${qb.addQueryValue(segment.id, "String")}
             and state_id in ${qb.addQueryValue(
-              indexedConfig.map((c) => c.stateId),
-              "Array(String)",
-            )}
+                indexedConfig.map((c) => c.stateId),
+                "Array(String)",
+              )}
             and computed_at <= toDateTime64(${nowSeconds}, 3)
             ${lowerBoundClause}
           group by
@@ -3276,7 +3228,7 @@ export async function computeAssignments({
           computedPropertyId: userProperty.id,
           version,
         });
-        const qb = new ClickHouseQueryBuilder();
+        const qb = new StarRocksQueryBuilder();
         const ac = userPropertyToAssignment({
           userProperty,
           qb,
@@ -3284,13 +3236,13 @@ export async function computeAssignments({
 
         const stateQuery = ac
           ? assignUserPropertiesQuery({
-              workspaceId,
-              userPropertyId: userProperty.id,
-              config: ac,
-              qb,
-              now,
-              periodBound: period?.maxTo.getTime(),
-            })
+            workspaceId,
+            userPropertyId: userProperty.id,
+            config: ac,
+            qb,
+            now,
+            periodBound: period?.maxTo.getTime(),
+          })
           : null;
         const queries: string[] = [];
 
@@ -3340,7 +3292,7 @@ export async function computeAssignments({
 
     await Promise.all(
       [...segmentQueries, ...userPropertyQueries].map((group) =>
-        execAssignmentQueryGroup(group, clickhouseClient),
+        execAssignmentQueryGroup(group),
       ),
     );
 
@@ -3448,17 +3400,17 @@ async function processRowsInner({
           const update: ComputedPropertyUpdate =
             assignment.type === "segment"
               ? {
-                  type: "segment",
-                  segmentId: assignment.computed_property_id,
-                  segmentVersion: updateVersion,
-                  currentlyInSegment: assignment.latest_segment_value,
-                }
+                type: "segment",
+                segmentId: assignment.computed_property_id,
+                segmentVersion: updateVersion,
+                currentlyInSegment: assignment.latest_segment_value,
+              }
               : {
-                  type: "user_property",
-                  userPropertyId: assignment.computed_property_id,
-                  value: assignment.latest_user_property_value,
-                  userPropertyVersion: updateVersion,
-                };
+                type: "user_property",
+                userPropertyId: assignment.computed_property_id,
+                value: assignment.latest_user_property_value,
+                userPropertyVersion: updateVersion,
+              };
 
           return startHubspotUserIntegrationWorkflow({
             workspaceId: assignment.workspace_id,
@@ -3518,7 +3470,7 @@ const processRows: typeof processRowsInner = function processRows(args) {
 interface BaseProcessAssignmentsQueryArgs {
   workspaceId: string;
   computedPropertyId: string;
-  qb: ClickHouseQueryBuilder;
+  qb: StarRocksQueryBuilder;
   computedPropertyVersion: string;
   now: number;
   periodByComputedPropertyId: PeriodByComputedPropertyId;
@@ -3709,10 +3661,7 @@ class AssignmentProcessor {
       let cursor: string | null = null;
       let retrieved = this.pageSize;
       while (retrieved >= this.pageSize) {
-        const qb = new ClickHouseQueryBuilder();
-        const clickhouseClient = createClickhouseClient({
-          requestTimeout: config().clickhouseComputePropertiesRequestTimeout,
-        });
+        const qb = new StarRocksQueryBuilder();
         const currentCursor = cursor;
         const results = await withSpan(
           { name: "process-assignments-query-page" },
@@ -3747,22 +3696,13 @@ class AssignmentProcessor {
                 qb,
               });
 
-              const resultSet = await chQuery(
-                {
-                  query,
-                  query_id: pageQueryId,
-                  query_params: qb.getQueries(),
-                  format: "JSONEachRow",
-                  clickhouse_settings: {
-                    wait_end_of_query: 1,
-                    max_execution_time:
-                      config().clickhouseComputePropertiesMaxExecutionTime,
-                    join_algorithm: "grace_hash",
-                  },
-                },
-                { clickhouseClient },
+              const resultSet = await srQuery(
+                query,
+                Object.values(qb.getQueries()),
               );
-              const resultRows = await resultSet.json();
+              const resultRows = Array.isArray(resultSet)
+                ? resultSet
+                : [resultSet];
               const nextCursor = await processRows({
                 rows: resultRows,
                 workspaceId: this.params.workspaceId,

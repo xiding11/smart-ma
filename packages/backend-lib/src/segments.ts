@@ -15,12 +15,6 @@ import { err, ok, Result } from "neverthrow";
 import { PostgresError } from "pg-error-enum";
 import { validate as validateUuid } from "uuid";
 
-import {
-  clickhouseClient,
-  ClickHouseQueryBuilder,
-  query as chQuery,
-} from "./clickhouse";
-import { assignmentSequentialConsistency } from "./config";
 import { db, TxQueryError, txQueryResult } from "./db";
 import {
   segment as dbSegment,
@@ -28,6 +22,7 @@ import {
 } from "./db/schema";
 import { jsonValue } from "./jsonPath";
 import logger from "./logger";
+import { query as srQuery } from "./starrocks";
 import {
   DeleteSegmentRequest,
   EnrichedSegment,
@@ -78,36 +73,27 @@ export async function findAllSegmentAssignmentsByIds({
   segmentIds: string[];
   userId: string;
 }): Promise<{ segmentId: string; inSegment: boolean }[]> {
-  const qb = new ClickHouseQueryBuilder();
-  const workspaceIdParam = qb.addQueryValue(workspaceId, "String");
-  const userIdParam = qb.addQueryValue(userId, "String");
+  // StarRocks primary key model allows direct query instead of argMax aggregation
   const query = `
     SELECT
-      computed_property_id,
-      argMax(segment_value, assigned_at) as latest_segment_value
-    FROM computed_property_assignments_v2
+      segment_id,
+      in_segment
+    FROM segment_assignments
     WHERE
-      workspace_id = ${workspaceIdParam}
-      AND type = 'segment'
-      AND user_id = ${userIdParam}
-      AND computed_property_id IN ${qb.addQueryValue(segmentIds, "Array(String)")}
-    GROUP BY computed_property_id
+      workspace_id = ?
+      AND user_id = ?
+      AND segment_id IN (${segmentIds.map(() => "?").join(", ")})
   `;
 
-  const result = await chQuery({
-    query,
-    query_params: qb.getQueries(),
-    clickhouse_settings: {
-      select_sequential_consistency: assignmentSequentialConsistency(),
-    },
-  });
-  const rows = await result.json<{
-    computed_property_id: string;
-    latest_segment_value: boolean;
-  }>();
+  const params = [workspaceId, userId, ...segmentIds];
+  const rows = await srQuery<{
+    segment_id: string;
+    in_segment: boolean;
+  }>(query, params);
+
   return rows.map((row) => ({
-    segmentId: row.computed_property_id,
-    inSegment: row.latest_segment_value,
+    segmentId: row.segment_id,
+    inSegment: row.in_segment,
   }));
 }
 
@@ -124,34 +110,25 @@ export async function findAllSegmentAssignmentsByIdsForUsers({
     return {};
   }
 
-  const qb = new ClickHouseQueryBuilder();
-  const workspaceIdParam = qb.addQueryValue(workspaceId, "String");
+  // StarRocks primary key model allows direct query instead of argMax aggregation
   const query = `
     SELECT
       user_id,
-      computed_property_id,
-      argMax(segment_value, assigned_at) as latest_segment_value
-    FROM computed_property_assignments_v2
+      segment_id,
+      in_segment
+    FROM segment_assignments
     WHERE
-      workspace_id = ${workspaceIdParam}
-      AND type = 'segment'
-      AND user_id IN ${qb.addQueryValue(userIds, "Array(String)")}
-      AND computed_property_id IN ${qb.addQueryValue(segmentIds, "Array(String)")}
-    GROUP BY user_id, computed_property_id
+      workspace_id = ?
+      AND user_id IN (${userIds.map(() => "?").join(", ")})
+      AND segment_id IN (${segmentIds.map(() => "?").join(", ")})
   `;
 
-  const result = await chQuery({
-    query,
-    query_params: qb.getQueries(),
-    clickhouse_settings: {
-      select_sequential_consistency: assignmentSequentialConsistency(),
-    },
-  });
-  const rows = await result.json<{
+  const params = [workspaceId, ...userIds, ...segmentIds];
+  const rows = await srQuery<{
     user_id: string;
-    computed_property_id: string;
-    latest_segment_value: boolean;
-  }>();
+    segment_id: string;
+    in_segment: boolean;
+  }>(query, params);
 
   // Initialize results safely for all users
   const resultsByUser: Record<
@@ -167,8 +144,8 @@ export async function findAllSegmentAssignmentsByIdsForUsers({
     const userResults = resultsByUser[row.user_id];
     if (userResults) {
       userResults.push({
-        segmentId: row.computed_property_id,
-        inSegment: row.latest_segment_value,
+        segmentId: row.segment_id,
+        inSegment: row.in_segment,
       });
     }
   });
@@ -188,40 +165,37 @@ export async function findAllSegmentAssignments({
   const segments = await db().query.segment.findMany({
     where: eq(dbSegment.workspaceId, workspaceId),
   });
-  const qb = new ClickHouseQueryBuilder();
-  const workspaceIdParam = qb.addQueryValue(workspaceId, "String");
-  const userIdParam = qb.addQueryValue(userId, "String");
+
+  // StarRocks primary key model allows direct query instead of argMax aggregation
   const segmentIdsClause = segmentIds
-    ? `AND computed_property_id IN ${qb.addQueryValue(segmentIds, "Array(String)")}`
+    ? `AND segment_id IN (${segmentIds.map(() => "?").join(", ")})`
     : "";
   const query = `
     SELECT
-      computed_property_id,
-      argMax(segment_value, assigned_at) as latest_segment_value
-    FROM computed_property_assignments_v2
+      segment_id,
+      in_segment
+    FROM segment_assignments
     WHERE
-      workspace_id = ${workspaceIdParam}
-      AND type = 'segment'
-      AND user_id = ${userIdParam}
+      workspace_id = ?
+      AND user_id = ?
       ${segmentIdsClause}
-    GROUP BY computed_property_id
-    HAVING latest_segment_value = true
+      AND in_segment = true
   `;
-  const result = await chQuery({
-    query,
-    query_params: qb.getQueries(),
-    clickhouse_settings: {
-      select_sequential_consistency: assignmentSequentialConsistency(),
-    },
-  });
-  const rows = await result.json<{
-    computed_property_id: string;
-    latest_segment_value: boolean;
-  }>();
+
+  const params = segmentIds
+    ? [workspaceId, userId, ...segmentIds]
+    : [workspaceId, userId];
+
+  const rows = await srQuery<{
+    segment_id: string;
+    in_segment: boolean;
+  }>(query, params);
+
   const assignmentMap = new Map<string, boolean>();
   for (const row of rows) {
-    assignmentMap.set(row.computed_property_id, row.latest_segment_value);
+    assignmentMap.set(row.segment_id, row.in_segment);
   }
+
   const segmentAssignment = segments.reduce<Record<string, boolean | null>>(
     (memo, curr) => {
       memo[curr.name] = assignmentMap.get(curr.id) ?? null;
@@ -639,34 +613,26 @@ async function getWorkspaceSegmentAssignments({
 }: {
   workspaceId: string;
 }) {
-  const qb = new ClickHouseQueryBuilder();
-  const workspaceIdParam = qb.addQueryValue(workspaceId, "String");
+  // StarRocks primary key model allows direct query instead of argMax aggregation
   const query = `
     SELECT
-      computed_property_id,
+      segment_id,
       user_id,
-      argMax(segment_value, assigned_at) as latest_segment_value
-    FROM computed_property_assignments_v2
+      in_segment
+    FROM segment_assignments
     WHERE
-      workspace_id = ${workspaceIdParam}
-      AND type = 'segment'
-    GROUP BY computed_property_id, user_id
+      workspace_id = ?
   `;
-  const result = await chQuery({
-    query,
-    query_params: qb.getQueries(),
-    clickhouse_settings: {
-      select_sequential_consistency: assignmentSequentialConsistency(),
-    },
-  });
-  const rows = await result.json<{
-    computed_property_id: string;
-    latest_segment_value: boolean;
+
+  const rows = await srQuery<{
+    segment_id: string;
+    in_segment: boolean;
     user_id: string;
-  }>();
+  }>(query, [workspaceId]);
+
   return rows.map((row) => ({
-    segmentId: row.computed_property_id,
-    inSegment: row.latest_segment_value,
+    segmentId: row.segment_id,
+    inSegment: row.in_segment,
     userId: row.user_id,
   }));
 }
@@ -984,52 +950,49 @@ export async function findRecentlyUpdatedUsersInSegment({
   assignedSince: number;
   pageSize: number;
 }): Promise<{ userId: string }[]> {
-  const qb = new ClickHouseQueryBuilder();
-  const workspaceIdParam = qb.addQueryValue(workspaceId, "String");
-  const segmentIdParam = qb.addQueryValue(segmentId, "String");
-  const paginationClause = !cursor
-    ? ""
-    : `AND user_id > ${qb.addQueryValue(cursor, "String")}`;
+  const paginationClause = !cursor ? "" : `AND user_id > ?`;
 
   const query = `
-    SELECT user_id as "userId" FROM computed_property_assignments_v2
+    SELECT user_id as userId FROM segment_assignments
     WHERE
-      workspace_id = ${workspaceIdParam}
-      AND type = 'segment'
-      AND computed_property_id = ${segmentIdParam}
-      AND assigned_at > toDateTime64(${assignedSince / 1000}, 3)
-      AND segment_value = true
+      workspace_id = ?
+      AND segment_id = ?
+      AND assigned_at > FROM_UNIXTIME(?)
+      AND in_segment = true
       ${paginationClause}
+    ORDER BY user_id
     LIMIT ${pageSize}
   `;
-  const result = await chQuery({
-    query,
-    query_params: qb.getQueries(),
-    clickhouse_settings: {
-      select_sequential_consistency: assignmentSequentialConsistency(),
-    },
-  });
-  const rows = await result.json<{ userId: string }>();
+
+  const params = cursor
+    ? [workspaceId, segmentId, assignedSince / 1000, cursor]
+    : [workspaceId, segmentId, assignedSince / 1000];
+
+  const rows = await srQuery<{ userId: string }>(query, params);
   return rows;
 }
 
 export async function insertSegmentAssignments(
   rawAssignments: SegmentBulkUpsertItem[],
 ) {
-  const client = clickhouseClient();
-  const assignments = rawAssignments.map((assignment) => ({
-    workspace_id: assignment.workspaceId,
-    type: "segment",
-    user_id: assignment.userId,
-    computed_property_id: assignment.segmentId,
-    segment_value: assignment.inSegment,
-  }));
-  await client.insert({
-    table: "computed_property_assignments_v2",
-    values: assignments,
-    format: "JSONEachRow",
-    clickhouse_settings: { wait_end_of_query: 1 },
-  });
+  if (rawAssignments.length === 0) return;
+
+  // StarRocks primary key model with automatic UPSERT
+  const query = `
+    INSERT INTO segment_assignments 
+    (workspace_id, user_id, segment_id, in_segment, assigned_at)
+    VALUES ${rawAssignments.map(() => "(?, ?, ?, ?, ?)").join(", ")}
+  `;
+
+  const params = rawAssignments.flatMap((assignment) => [
+    assignment.workspaceId,
+    assignment.userId,
+    assignment.segmentId,
+    assignment.inSegment,
+    new Date(),
+  ]);
+
+  await srQuery(query, params);
 }
 
 export async function getSegmentAssignmentDb({
@@ -1041,30 +1004,23 @@ export async function getSegmentAssignmentDb({
   segmentId: string;
   userId: string;
 }): Promise<boolean | null> {
-  const qb = new ClickHouseQueryBuilder();
-  const workspaceIdParam = qb.addQueryValue(workspaceId, "String");
-  const segmentIdParam = qb.addQueryValue(segmentId, "String");
-  const userIdParam = qb.addQueryValue(userId, "String");
+  // StarRocks primary key model allows direct query instead of argMax aggregation
   const query = `
     SELECT
-      argMax(segment_value, assigned_at) as latest_segment_value
-    FROM computed_property_assignments_v2
+      in_segment
+    FROM segment_assignments
     WHERE
-      workspace_id = ${workspaceIdParam}
-      AND type = 'segment'
-      AND computed_property_id = ${segmentIdParam}
-      AND user_id = ${userIdParam}
-    GROUP BY computed_property_id, user_id
+      workspace_id = ?
+      AND segment_id = ?
+      AND user_id = ?
   `;
-  const result = await chQuery({
-    query,
-    query_params: qb.getQueries(),
-    clickhouse_settings: {
-      select_sequential_consistency: assignmentSequentialConsistency(),
-    },
-  });
-  const rows = await result.json<{ latest_segment_value: boolean }>();
-  return rows[0]?.latest_segment_value ?? null;
+
+  const rows = await srQuery<{ in_segment: boolean }>(query, [
+    workspaceId,
+    segmentId,
+    userId,
+  ]);
+  return rows[0]?.in_segment ?? null;
 }
 
 export async function deleteSegment(

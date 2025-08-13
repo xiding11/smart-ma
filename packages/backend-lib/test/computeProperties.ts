@@ -103,15 +103,17 @@ export async function readUpdatedComputedPropertyState({
     query,
     query_params: qb.getQueries(),
   });
-  const values = await response.json<{
-    workspace_id: string;
-    type: string;
-    computed_property_id: string;
-    state_id: string;
-    user_id: string;
-    computed_at: string;
-  }>();
-  return values.data;
+  const values = await response.json<
+    {
+      workspace_id: string;
+      type: string;
+      computed_property_id: string;
+      state_id: string;
+      user_id: string;
+      computed_at: string;
+    }[]
+  >();
+  return values;
 }
 
 export async function readAssignments({

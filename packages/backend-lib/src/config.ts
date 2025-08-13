@@ -27,11 +27,11 @@ const BaseRawConfigProps = {
   databaseName: Type.Optional(Type.String()),
   writeMode: Type.Optional(WriteMode),
   temporalAddress: Type.Optional(Type.String()),
-  clickhouseHost: Type.String(),
-  clickhouseProtocol: Type.Optional(Type.String()),
-  clickhouseDatabase: Type.Optional(Type.String()),
-  clickhouseUser: Type.String(),
-  clickhousePassword: Type.String(),
+  starrocksHost: Type.String(),
+  starrocksPort: Type.Optional(Type.String()),
+  starrocksDatabase: Type.Optional(Type.String()),
+  starrocksUser: Type.String(),
+  starrocksPassword: Type.String(),
   kafkaBrokers: Type.Optional(Type.String()),
   kafkaUsername: Type.Optional(Type.String()),
   kafkaPassword: Type.Optional(Type.String()),
@@ -224,8 +224,11 @@ export type Config = Overwrite<
     bootstrapEvents: boolean;
     bootstrapSafe: boolean;
     bootstrapWorker: boolean;
-    clickhouseDatabase: string;
-    clickhouseHost: string;
+    starrocksDatabase: string;
+    starrocksHost: string;
+    starrocksPort: string;
+    starrocksUser: string;
+    starrocksPassword: string;
     computedPropertiesActivityTaskQueue: string;
     computedPropertiesTaskQueue: string;
     computedPropertiesTopicName: string;
@@ -282,7 +285,7 @@ export type Config = Overwrite<
 
 export const SECRETS = new Set<keyof Config>([
   "databasePassword",
-  "clickhousePassword",
+  "starrocksPassword",
   "kafkaPassword",
   "hubspotClientSecret",
   "secretKey",
@@ -301,7 +304,7 @@ const defaultDbParams: Record<string, string> = {
 
 export const DEFAULT_BACKEND_CONFIG = {
   databasePassword: "password",
-  clickhousePassword: "password",
+  starrocksPassword: "",
   password: "password",
   secretKey: "o/UopmFUqiYriIzOCXnzZXGbcYTWuE3iVx2822jC0fY=",
 } as const;
@@ -356,9 +359,7 @@ function parseDatabaseUrl(
     rawConfig.databasePassword ?? DEFAULT_BACKEND_CONFIG.databasePassword;
   const databaseHost = rawConfig.databaseHost ?? "localhost";
   const databasePort = rawConfig.databasePort ?? "5432";
-  const database =
-    rawConfig.databaseName ??
-    (rawConfig.nodeEnv === NodeEnvEnum.Test ? "dittofeed_test" : "dittofeed");
+  const database = rawConfig.databaseName ?? "dittofeed"; // 统一使用dittofeed数据库，包括测试环境
   const url = new URL(
     `postgresql://${databaseUser}:${databasePassword}@${databaseHost}:${databasePort}/${database}`,
   );
@@ -431,9 +432,7 @@ function buildDashboardUrl({
 }
 
 function parseRawConfig(rawConfig: RawConfig): Config {
-  const clickhouseDatabase =
-    rawConfig.clickhouseDatabase ??
-    (rawConfig.nodeEnv === NodeEnvEnum.Test ? "dittofeed_test" : "dittofeed");
+  const starrocksDatabase = rawConfig.starrocksDatabase ?? "dittofeed"; // 统一使用dittofeed数据库，包括测试环境
 
   const {
     databaseUrl,
@@ -486,19 +485,17 @@ function parseRawConfig(rawConfig: RawConfig): Config {
     temporalAddress: defaultTemporalAddress(rawConfig.temporalAddress),
     databaseUrl,
     database,
-    clickhouseDatabase,
+    starrocksDatabase,
     databasePort,
     databaseHost,
     databaseUser,
     databasePassword,
     databaseParams,
-    clickhouseHost: defaultChUrl(
-      rawConfig.clickhouseHost,
-      rawConfig.clickhouseProtocol,
-    ),
-    clickhouseUser: rawConfig.clickhouseUser ?? "dittofeed",
-    clickhousePassword:
-      rawConfig.clickhousePassword ?? DEFAULT_BACKEND_CONFIG.clickhousePassword,
+    starrocksHost: rawConfig.starrocksHost ?? "localhost",
+    starrocksPort: rawConfig.starrocksPort ?? "9030",
+    starrocksUser: rawConfig.starrocksUser ?? "root",
+    starrocksPassword:
+      rawConfig.starrocksPassword ?? DEFAULT_BACKEND_CONFIG.starrocksPassword,
     kafkaBrokers: rawConfig.kafkaBrokers
       ? rawConfig.kafkaBrokers.split(",")
       : ["localhost:9092"],

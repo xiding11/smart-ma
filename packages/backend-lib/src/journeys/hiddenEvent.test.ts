@@ -150,11 +150,13 @@ describe("eventEntry journeys with hidden triggering events", () => {
       });
 
       const events = (
-        await resultSet.json<{
-          event_context: string | null;
-          properties: string;
-          event: string;
-        }>()
+        await resultSet.json<
+          {
+            event_context: string | null;
+            properties: string;
+            event: string;
+          }[]
+        >()
       ).map((event) => ({
         event: event.event,
         // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment

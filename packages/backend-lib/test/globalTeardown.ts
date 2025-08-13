@@ -1,18 +1,15 @@
 import { Client } from "pg";
 import { PostgresError } from "pg-error-enum";
 
-import { clickhouseClient } from "../src/clickhouse";
 import config from "../src/config";
 import logger from "../src/logger";
 
-async function dropClickhouse() {
-  await clickhouseClient().exec({
-    query: `DROP DATABASE IF EXISTS ${config().clickhouseDatabase} SYNC`,
-    clickhouse_settings: {
-      wait_end_of_query: 1,
-    },
-  });
-  await clickhouseClient().close();
+function dropClickhouse() {
+  // Use StarRocks compatibility layer - no operation needed
+  logger().info(
+    "Using StarRocks compatibility - database cleanup handled separately",
+  );
+  // Compatibility: just resolve without doing anything
 }
 
 async function dropPostgres() {
@@ -49,5 +46,5 @@ async function dropPostgres() {
 }
 
 export default async function globalTeardown() {
-  await Promise.all([dropClickhouse(), dropPostgres()]);
+  await Promise.all([Promise.resolve(dropClickhouse()), dropPostgres()]);
 }

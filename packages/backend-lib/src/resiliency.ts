@@ -84,23 +84,23 @@ function observeWorkspaceComputeLatencyInner({
  * Deprecated keeping around so doesn't cause temporal errors
  */
 // eslint-disable-next-line @typescript-eslint/no-empty-function
-export async function observeWorkspaceComputeLatency() {}
+export async function observeWorkspaceComputeLatency() { }
 
 async function emitPublicSignals({ workspaces }: { workspaces: Workspace[] }) {
   const [userCountsRes, messageCountsRes] = await Promise.all([
     chQuery({
-      query: `select workspace_id, uniq(user_id) as count from user_events_v2 group by workspace_id`,
+      query: `select workspace_id, COUNT(DISTINCT user_id) as count from user_events_v2 group by workspace_id`,
       format: "JSONEachRow",
     }),
     chQuery({
-      query: `select workspace_id, uniq(message_id) as count from user_events_v2 where event = 'DFInternalMessageSent'group by workspace_id`,
+      query: `select workspace_id, COUNT(DISTINCT message_id) as count from user_events_v2 where event = 'DFInternalMessageSent' group by workspace_id`,
       format: "JSONEachRow",
     }),
   ]);
 
   const [userCountRows, messageCountRows] = await Promise.all([
-    userCountsRes.json<{ workspace_id: string; count: string }>(),
-    messageCountsRes.json<{ workspace_id: string; count: string }>(),
+    userCountsRes.json<{ workspace_id: string; count: string }[]>(),
+    messageCountsRes.json<{ workspace_id: string; count: string }[]>(),
   ]);
   const userCounts: [string, number][] = [];
 

@@ -1,15 +1,9 @@
-import { ClickHouseSettings, Row } from "@clickhouse/client";
 import { writeToString } from "@fast-csv/format";
 import { format } from "date-fns";
 import { and, eq } from "drizzle-orm";
 import { arrayDefault } from "isomorphic-lib/src/arrays";
 import { ok, Result } from "neverthrow";
 
-import {
-  clickhouseClient,
-  ClickHouseQueryBuilder,
-  query as chQuery,
-} from "./clickhouse";
 import config from "./config";
 import { db } from "./db";
 import {
@@ -18,6 +12,7 @@ import {
 } from "./db/schema";
 import { kafkaProducer } from "./kafka";
 import logger from "./logger";
+import { query as srQuery } from "./starrocks";
 import {
   DownloadEventsRequest,
   EventType,
@@ -53,13 +48,12 @@ async function insertUserEventsDirect({
   userEvents: InsertUserEventInternal[];
   asyncInsert?: boolean;
 }) {
+  if (userEvents.length === 0) {
+    return;
+  }
+
   const values = userEvents.map((e) => {
-    const value: {
-      message_raw: string;
-      processing_time: string | null;
-      workspace_id: string;
-      message_id: string;
-    } = {
+    const value = {
       workspace_id: workspaceId,
       message_raw: e.messageRaw,
       processing_time: e.processingTime ?? null,
@@ -68,18 +62,20 @@ async function insertUserEventsDirect({
     return value;
   });
 
-  const settings: ClickHouseSettings = {
-    async_insert: asyncInsert ? 1 : undefined,
-    wait_for_async_insert: asyncInsert ? 1 : undefined,
-    wait_end_of_query: asyncInsert ? undefined : 1,
-  };
+  // StarRocks INSERT using batch insert
+  const query = `
+    INSERT INTO user_events_v2 (workspace_id, message_raw, processing_time, message_id)
+    VALUES ${values.map(() => "(?, ?, ?, ?)").join(", ")}
+  `;
 
-  await clickhouseClient().insert({
-    table: `user_events_v2 (message_raw, processing_time, workspace_id, message_id)`,
-    values,
-    clickhouse_settings: settings,
-    format: "JSONEachRow",
-  });
+  const params = values.flatMap((v) => [
+    v.workspace_id,
+    v.message_raw,
+    v.processing_time,
+    v.message_id,
+  ]);
+
+  await srQuery(query, params);
 }
 
 export async function insertUserEvents({
@@ -151,19 +147,10 @@ export async function findManyInternalEvents({
   event: InternalEventType;
   workspaceId: string;
 }): Promise<UserEvent[]> {
-  const query = `SELECT * FROM user_events_v2 WHERE event_type = 'track' AND event = {event:String} AND workspace_id = {workspaceId:String}`;
+  const query = `SELECT * FROM user_events_v2 WHERE event_type = 'track' AND event = ? AND workspace_id = ?`;
 
-  const resultSet = await clickhouseClient().query({
-    query,
-    format: "JSONEachRow",
-    query_params: {
-      event,
-      workspaceId,
-    },
-  });
-
-  const results = await resultSet.json<UserEvent>();
-  return results;
+  const results = await srQuery(query, [event, workspaceId]);
+  return results as UserEvent[];
 }
 
 export async function findUserIdByMessageId({
@@ -173,19 +160,12 @@ export async function findUserIdByMessageId({
   messageId: string;
   workspaceId: string;
 }): Promise<string | null> {
-  const query = `SELECT user_id FROM user_events_v2 WHERE message_id = {messageId:String} AND workspace_id = {workspaceId:String} LIMIT 1`;
+  const query = `SELECT user_id FROM user_events_v2 WHERE message_id = ? AND workspace_id = ? LIMIT 1`;
 
-  const resultSet = await chQuery({
-    query,
-    format: "JSONEachRow",
-    query_params: {
-      messageId,
-      workspaceId,
-    },
-  });
-
-  const results = await resultSet.json<{ user_id: string }>();
-  return results[0]?.user_id ?? null;
+  const results = await srQuery(query, [messageId, workspaceId]);
+  return (
+    (results[0] as { user_id: string | null } | undefined)?.user_id ?? null
+  );
 }
 
 export interface InternalEvent {
@@ -232,25 +212,16 @@ export async function findIdentifyTraits({
 }): Promise<string[]> {
   const query = `
     SELECT DISTINCT
-      arrayJoin(JSONExtractKeys(properties)) AS trait
+      get_json_string(properties, '$') AS trait  
     FROM user_events_v2
     WHERE
-      workspace_id = {workspaceId:String}
-      and event_type = 'identify'
-    limit {limit:Int32}
+      workspace_id = ?
+      AND event_type = 'identify'
+    LIMIT ?
   `;
 
-  const resultSet = await chQuery({
-    query,
-    format: "JSONEachRow",
-    query_params: {
-      workspaceId,
-      limit,
-    },
-  });
-
-  const results = await resultSet.json<{ trait: string }>();
-  return results.map((o) => o.trait);
+  const results = await srQuery(query, [workspaceId, limit]);
+  return results.map((o) => (o as { trait: string }).trait);
 }
 
 export async function findTrackProperties({
@@ -260,52 +231,40 @@ export async function findTrackProperties({
   workspaceId: string;
   limit?: number;
 }): Promise<GetPropertiesResponse["properties"]> {
-  const qb = new ClickHouseQueryBuilder();
-  const workspaceIdParam = qb.addQueryValue(workspaceId, "String");
-  const limitParam = qb.addQueryValue(limit, "Int32");
   const query = `
     SELECT
-      arrayJoin(JSONExtractKeys(properties)) AS property,
-      max(processing_time) AS max_processing_time,
+      get_json_string(properties, '$') AS property,
+      MAX(processing_time) AS max_processing_time,
       event
     FROM user_events_v2
     WHERE
-      workspace_id = ${workspaceIdParam}
-      and event_type = 'track'
+      workspace_id = ?
+      AND event_type = 'track'
     GROUP BY
       property,
       event
     ORDER BY
       max_processing_time DESC
-    LIMIT ${limitParam}
+    LIMIT ?
   `;
 
-  const resultSet = await chQuery({
-    query,
-    format: "JSONEachRow",
-    query_params: qb.getQueries(),
-  });
-
-  const results = await resultSet.json<{
-    property: string;
-    event: string;
-    max_processing_time: string;
-  }>();
+  const results = await srQuery(query, [workspaceId, limit]);
 
   return results.reduce<Record<string, string[]>>((acc, o) => {
-    const properties = acc[o.event] ?? [];
-    properties.push(o.property);
-    acc[o.event] = properties;
+    const row = o as { event: string; property: string };
+    const properties = acc[row.event] ?? [];
+    properties.push(row.property);
+    acc[row.event] = properties;
     return acc;
   }, {});
 }
 
 export type UserIdsByPropertyValue = Record<string, string[]>;
 
-function buildUserEventQueryClauses(
-  params: GetEventsRequest,
-  qb: ClickHouseQueryBuilder,
-) {
+function buildUserEventQueryClauses(params: GetEventsRequest): {
+  whereClause: string;
+  queryParams: unknown[];
+} {
   const {
     workspaceId,
     startDate,
@@ -319,74 +278,70 @@ function buildUserEventQueryClauses(
     messageId,
   } = params;
 
-  const workspaceIdClause = `workspace_id = ${qb.addQueryValue(workspaceId, "String")}`;
+  const queryParams: unknown[] = [workspaceId];
+  const conditions: string[] = ["workspace_id = ?"];
 
-  const startDateClause = startDate
-    ? `AND processing_time >= ${qb.addQueryValue(startDate, "DateTime64(3)")}`
-    : "";
+  if (startDate) {
+    conditions.push("processing_time >= ?");
+    queryParams.push(startDate);
+  }
 
-  const endDateClause = endDate
-    ? `AND processing_time <= ${qb.addQueryValue(endDate, "DateTime64(3)")}`
-    : "";
+  if (endDate) {
+    conditions.push("processing_time <= ?");
+    queryParams.push(endDate);
+  }
 
-  const userIdClause = userId
-    ? `AND user_id = ${qb.addQueryValue(userId, "String")}`
-    : "";
+  if (userId) {
+    conditions.push("user_id = ?");
+    queryParams.push(userId);
+  }
 
-  let messageIdClause = "";
   if (messageId) {
     if (typeof messageId === "string") {
-      messageIdClause = `AND message_id = ${qb.addQueryValue(messageId, "String")}`;
+      conditions.push("message_id = ?");
+      queryParams.push(messageId);
     } else {
-      messageIdClause = `AND message_id IN ${qb.addQueryValue(messageId, "Array(String)")}`;
+      conditions.push(`message_id IN (${messageId.map(() => "?").join(", ")})`);
+      queryParams.push(...messageId);
     }
   }
 
-  const searchClause = searchTerm
-    ? `AND (CAST(event_type AS String) LIKE ${qb.addQueryValue(
-        `%${searchTerm}%`,
-        "String",
-      )} OR CAST(event AS String) LIKE ${qb.addQueryValue(
-        `%${searchTerm}%`,
-        "String",
-      )} OR message_id = ${qb.addQueryValue(searchTerm, "String")})`
-    : "";
+  if (searchTerm) {
+    conditions.push(
+      "(CAST(event_type AS CHAR) LIKE ? OR CAST(event AS CHAR) LIKE ? OR message_id = ?)",
+    );
+    queryParams.push(`%${searchTerm}%`, `%${searchTerm}%`, searchTerm);
+  }
 
-  const eventClause =
-    event && event.length > 0
-      ? `AND event IN ${qb.addQueryValue(event, "Array(String)")}`
-      : "";
+  if (event && event.length > 0) {
+    conditions.push(`event IN (${event.map(() => "?").join(", ")})`);
+    queryParams.push(...event);
+  }
 
-  const broadcastIdClause = broadcastId
-    ? `AND JSONExtractString(properties, 'broadcastId') = ${qb.addQueryValue(broadcastId, "String")}`
-    : "";
+  if (broadcastId) {
+    conditions.push("GET_JSON_STRING(properties, '$.broadcastId') = ?");
+    queryParams.push(broadcastId);
+  }
 
-  const journeyIdClause = journeyId
-    ? `AND JSONExtractString(properties, 'journeyId') = ${qb.addQueryValue(journeyId, "String")}`
-    : "";
+  if (journeyId) {
+    conditions.push("GET_JSON_STRING(properties, '$.journeyId') = ?");
+    queryParams.push(journeyId);
+  }
 
-  const eventTypeClause = eventType
-    ? `AND event_type = ${qb.addQueryValue(eventType, "String")}`
-    : "";
+  if (eventType) {
+    conditions.push("event_type = ?");
+    queryParams.push(eventType);
+  }
 
   return {
-    workspaceIdClause,
-    startDateClause,
-    endDateClause,
-    userIdClause,
-    messageIdClause,
-    searchClause,
-    eventClause,
-    broadcastIdClause,
-    journeyIdClause,
-    eventTypeClause,
+    whereClause: conditions.join(" AND "),
+    queryParams,
   };
 }
 
 async function buildWorkspaceIdClause(
   workspaceId: string,
-  qb: ClickHouseQueryBuilder,
-): Promise<string> {
+): Promise<{ clause: string; params: unknown[] }> {
   const childWorkspaceIds = (
     await db()
       .select({ id: dbWorkspace.id })
@@ -394,32 +349,24 @@ async function buildWorkspaceIdClause(
       .where(eq(dbWorkspace.parentWorkspaceId, workspaceId))
   ).map((o) => o.id);
 
-  return childWorkspaceIds.length
-    ? `workspace_id IN ${qb.addQueryValue(childWorkspaceIds, "Array(String)")}`
-    : `workspace_id = ${qb.addQueryValue(workspaceId, "String")}`;
+  if (childWorkspaceIds.length) {
+    return {
+      clause: `workspace_id IN (${childWorkspaceIds.map(() => "?").join(", ")})`,
+      params: childWorkspaceIds,
+    };
+  }
+  return {
+    clause: "workspace_id = ?",
+    params: [workspaceId],
+  };
 }
 
 function buildUserEventInnerQuery(
-  clauses: ReturnType<typeof buildUserEventQueryClauses> & {
-    workspaceIdClause: string;
-  },
+  whereClause: string,
   includeContext?: boolean,
-) {
-  const {
-    workspaceIdClause,
-    startDateClause,
-    endDateClause,
-    userIdClause,
-    searchClause,
-    eventClause,
-    broadcastIdClause,
-    journeyIdClause,
-    eventTypeClause,
-    messageIdClause,
-  } = clauses;
-
+): string {
   const contextField = includeContext
-    ? ", JSONExtractString(message_raw, 'context') AS context"
+    ? ", JSON_QUERY(message_raw, '$.context') AS context"
     : "";
 
   return `
@@ -433,20 +380,10 @@ function buildUserEventInnerQuery(
         event,
         event_type,
         processing_time,
-        JSONExtractRaw(message_raw, 'traits') AS traits,
-        JSONExtractRaw(message_raw, 'properties') AS properties${contextField}
+        JSON_QUERY(message_raw, '$.traits') AS traits,
+        JSON_QUERY(message_raw, '$.properties') AS properties${contextField}
     FROM user_events_v2
-    WHERE
-      ${workspaceIdClause}
-      ${startDateClause}
-      ${endDateClause}
-      ${userIdClause}
-      ${searchClause}
-      ${eventClause}
-      ${broadcastIdClause}
-      ${journeyIdClause}
-      ${eventTypeClause}
-      ${messageIdClause}
+    WHERE ${whereClause}
     ORDER BY processing_time DESC
   `;
 }
@@ -466,56 +403,40 @@ export async function findUserEvents({
   messageId,
   includeContext,
 }: GetEventsRequest): Promise<UserEventsWithTraits[]> {
-  const qb = new ClickHouseQueryBuilder();
+  const workspaceClause = await buildWorkspaceIdClause(workspaceId);
+  const eventClauses = buildUserEventQueryClauses({
+    workspaceId,
+    startDate,
+    endDate,
+    userId,
+    searchTerm,
+    event,
+    broadcastId,
+    journeyId,
+    eventType,
+    messageId,
+  });
 
-  const workspaceIdClause = await buildWorkspaceIdClause(workspaceId, qb);
-  const queryClauses = buildUserEventQueryClauses(
-    {
-      workspaceId,
-      startDate,
-      endDate,
-      userId,
-      searchTerm,
-      event,
-      broadcastId,
-      journeyId,
-      eventType,
-      messageId,
-    },
-    qb,
-  );
+  // Combine workspace clause with event clauses
+  const allParams = [...workspaceClause.params, ...eventClauses.queryParams];
+  const combinedWhere = `${workspaceClause.clause} AND ${eventClauses.whereClause}`;
 
-  const paginationClause = limit
-    ? `LIMIT ${qb.addQueryValue(offset, "Int32")},${qb.addQueryValue(
-        limit,
-        "Int32",
-      )}`
-    : "";
+  const paginationClause = limit ? `LIMIT ${limit} OFFSET ${offset}` : "";
 
-  const innerQuery = buildUserEventInnerQuery(
-    {
-      ...queryClauses,
-      workspaceIdClause,
-    },
-    includeContext,
-  );
+  const innerQuery = buildUserEventInnerQuery(combinedWhere, includeContext);
 
   const eventsQuery = `
     ${innerQuery}
     ${paginationClause}
   `;
 
-  const eventsResultSet = await chQuery({
-    query: eventsQuery,
-    format: "JSONEachRow",
-    query_params: qb.getQueries(),
-  });
   logger().debug(
-    { eventsQuery, queryParams: qb.getQueries() },
+    { eventsQuery, queryParams: allParams },
     "findUserEvents query",
   );
 
-  return await eventsResultSet.json<UserEventsWithTraits>();
+  const eventsResultSet = await srQuery(eventsQuery, allParams);
+  return eventsResultSet as UserEventsWithTraits[];
 }
 
 export async function findUserEventCount({
@@ -531,46 +452,34 @@ export async function findUserEventCount({
   messageId,
   includeContext,
 }: Omit<GetEventsRequest, "limit" | "offset">): Promise<number> {
-  const qb = new ClickHouseQueryBuilder();
-
-  const workspaceIdClause = await buildWorkspaceIdClause(workspaceId, qb);
-  const queryClauses = buildUserEventQueryClauses(
-    {
-      workspaceId,
-      startDate,
-      endDate,
-      userId,
-      searchTerm,
-      event,
-      broadcastId,
-      journeyId,
-      eventType,
-      messageId,
-      includeContext,
-    },
-    qb,
-  );
-
-  const innerQuery = buildUserEventInnerQuery(
-    {
-      ...queryClauses,
-      workspaceIdClause,
-    },
+  const workspaceClause = await buildWorkspaceIdClause(workspaceId);
+  const eventClauses = buildUserEventQueryClauses({
+    workspaceId,
+    startDate,
+    endDate,
+    userId,
+    searchTerm,
+    event,
+    broadcastId,
+    journeyId,
+    eventType,
+    messageId,
     includeContext,
-  );
+  });
+
+  // Combine workspace clause with event clauses
+  const allParams = [...workspaceClause.params, ...eventClauses.queryParams];
+  const combinedWhere = `${workspaceClause.clause} AND ${eventClauses.whereClause}`;
+
+  const innerQuery = buildUserEventInnerQuery(combinedWhere, includeContext);
 
   const countQuery = `
-    SELECT count() AS count
+    SELECT count(*) AS count
     FROM (${innerQuery}) AS inner_query
   `;
 
-  const countResultSet = await chQuery({
-    query: countQuery,
-    format: "JSONEachRow",
-    query_params: qb.getQueries(),
-  });
-
-  const countResults = await countResultSet.json<{ count: number }>();
+  const countResultSet = await srQuery(countQuery, allParams);
+  const countResults = countResultSet as { count: number }[];
   return countResults[0]?.count ?? 0;
 }
 
@@ -649,50 +558,34 @@ export async function findUserIdsByUserProperty({
     return {};
   }
 
-  const queryBuilder = new ClickHouseQueryBuilder();
-  const workspaceIdParam = queryBuilder.addQueryValue(workspaceId, "String");
-  const computedPropertyId = queryBuilder.addQueryValue(
-    userProperty.id,
-    "String",
-  );
-  const valueSetParam = queryBuilder.addQueryValue(
-    Array.from(valueSet),
-    "Array(String)",
-  );
-
   const query = `
     select user_id, user_property_value
     from computed_property_assignments_v2
-    where workspace_id = ${workspaceIdParam}
-      and user_property_value in ${valueSetParam}
-      and computed_property_id = ${computedPropertyId}
+    where workspace_id = ?
+      and user_property_value in (${Array.from(valueSet)
+      .map(() => "?")
+      .join(", ")})
+      and computed_property_id = ?
     order by assigned_at desc
   `;
 
-  const queryResults = await clickhouseClient().query({
-    query,
-    format: "JSONEachRow",
-    query_params: queryBuilder.getQueries(),
-  });
+  const params = [workspaceId, ...Array.from(valueSet), userProperty.id];
+  const queryResults = await srQuery(query, params);
+  const rows = queryResults as {
+    user_id: string;
+    user_property_value: string;
+  }[];
 
   const result: UserIdsByPropertyValue = {};
 
-  for await (const rows of queryResults.stream()) {
-    await Promise.all([
-      (rows as Row[]).forEach((row) => {
-        // eslint-disable-next-line @typescript-eslint/naming-convention
-        const { user_id, user_property_value } = row.json<{
-          user_id: string;
-          user_property_value: string;
-        }>();
-        let userResult = result[user_property_value];
-        if (!userResult) {
-          userResult = [];
-          result[user_property_value] = userResult;
-        }
-        userResult.push(user_id);
-      }),
-    ]);
+  for (const row of rows) {
+    const { user_id, user_property_value } = row;
+    let userResult = result[user_property_value];
+    if (!userResult) {
+      userResult = [];
+      result[user_property_value] = userResult;
+    }
+    userResult.push(user_id);
   }
   return result;
 }
@@ -749,12 +642,9 @@ export async function findUserEventsById({
 }: {
   messageIds: string[];
 }): Promise<UserEventsWithTraits[]> {
-  const qb = new ClickHouseQueryBuilder();
-
-  const messageIdClause =
-    messageIds.length > 0
-      ? `message_id IN ${qb.addQueryValue(messageIds, "Array(String)")}`
-      : "1=0";
+  if (messageIds.length === 0) {
+    return [];
+  }
 
   const query = `
     SELECT
@@ -767,20 +657,15 @@ export async function findUserEventsById({
         event,
         event_type,
         processing_time,
-        JSONExtractRaw(message_raw, 'traits') AS traits,
-        JSONExtractRaw(message_raw, 'properties') AS properties
+        JSON_EXTRACT(message_raw, '$.traits') AS traits,
+        JSON_EXTRACT(message_raw, '$.properties') AS properties
     FROM user_events_v2
-    WHERE ${messageIdClause}
+    WHERE message_id IN (${messageIds.map(() => "?").join(", ")})
     ORDER BY processing_time DESC
   `;
 
-  const resultSet = await chQuery({
-    query,
-    format: "JSONEachRow",
-    query_params: qb.getQueries(),
-  });
-
-  return await resultSet.json<UserEventsWithTraits>();
+  const resultSet = await srQuery(query, messageIds);
+  return resultSet as UserEventsWithTraits[];
 }
 
 export async function getEventsById({

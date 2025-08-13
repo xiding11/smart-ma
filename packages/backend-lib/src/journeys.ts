@@ -1,4 +1,3 @@
-import { Row } from "@clickhouse/client";
 import { Type } from "@sinclair/typebox";
 import { and, eq, inArray, isNotNull, not, SQL } from "drizzle-orm";
 import { MESSAGE_EVENTS } from "isomorphic-lib/src/constants";
@@ -21,11 +20,6 @@ import NodeCache from "node-cache";
 import { PostgresError } from "pg-error-enum";
 import { validate as validateUuid } from "uuid";
 
-import {
-  ClickHouseQueryBuilder,
-  query as chQuery,
-  streamClickhouseQuery,
-} from "./clickhouse";
 import { enqueueRecompute } from "./computedProperties/computePropertiesWorkflow/lifecycle";
 import { QUEUE_ITEM_PRIORITIES } from "./constants";
 import { Db, db, insert, QueryError, queryResult } from "./db";
@@ -37,6 +31,7 @@ import {
 import logger from "./logger";
 import { restartUserJourneyWorkflow } from "./restartUserJourneyWorkflow/lifecycle";
 import { findManySegmentResourcesSafe, findSegmentResource } from "./segments";
+import { query as srQuery } from "./starrocks";
 import {
   BaseMessageNodeStats,
   ChannelType,
@@ -303,7 +298,6 @@ export async function getJourneyMessageStats({
   }
   const journeyIds = journeys.map((j) => j.id);
   const messageStats: JourneyMessageStats[] = [];
-  const qb = new ClickHouseQueryBuilder();
 
   const query = `
     SELECT
@@ -313,29 +307,21 @@ export async function getJourneyMessageStats({
         count(resolved_message_id) AS count
     FROM (
             SELECT
-                JSON_VALUE(message_raw, '$.properties.journeyId') AS journey_id,
-                JSON_VALUE(message_raw, '$.properties.nodeId') AS node_id,
-                JSON_VALUE(message_raw, '$.properties.runId') AS run_id,
-                if(
-                    (
-                        JSON_VALUE(message_raw, '$.properties.messageId') AS property_message_id
-                    ) != '',
-                    property_message_id,
+                JSON_EXTRACT(message_raw, '$.properties.journeyId') AS journey_id,
+                JSON_EXTRACT(message_raw, '$.properties.nodeId') AS node_id,
+                JSON_EXTRACT(message_raw, '$.properties.runId') AS run_id,
+                IF(
+                    JSON_EXTRACT(message_raw, '$.properties.messageId') != '',
+                    JSON_EXTRACT(message_raw, '$.properties.messageId'),
                     message_id
                 ) AS resolved_message_id,
-                argMax(event, event_time) as last_event
+                last_value(event) OVER (PARTITION BY journey_id, node_id, run_id, resolved_message_id ORDER BY event_time) as last_event
             FROM user_events_v2
             WHERE
-                workspace_id = ${qb.addQueryValue(workspaceId, "String")}
-                AND journey_id in ${qb.addQueryValue(
-                  journeyIds,
-                  "Array(String)",
-                )}
+                workspace_id = ?
+                AND JSON_EXTRACT(message_raw, '$.properties.journeyId') IN (${journeyIds.map(() => "?").join(", ")})
                 AND (event_type = 'track')
-                AND (event in ${qb.addQueryValue(
-                  MESSAGE_EVENTS,
-                  "Array(String)",
-                )})
+                AND (event IN (${MESSAGE_EVENTS.map(() => "?").join(", ")}))
             GROUP BY
                 journey_id,
                 node_id,
@@ -347,33 +333,27 @@ export async function getJourneyMessageStats({
         node_id,
         event
   `;
-  const resultsSet = await chQuery({
-    query,
-    query_params: qb.getQueries(),
-    format: "JSONEachRow",
-  });
-  const statsMap = new Map<string, Map<string, Map<string, number>>>();
-  await streamClickhouseQuery(resultsSet, (row) => {
-    for (const i of row) {
-      const item = i as {
-        journey_id: string;
-        // represents the last observed event for a given email
-        // so for example a clicked email will also have been opened and
-        // delivered
-        event: string;
-        node_id: string;
-        count: string;
-      };
-      const journeyStats =
-        statsMap.get(item.journey_id) ?? new Map<string, Map<string, number>>();
-      const nodeStats =
-        journeyStats.get(item.node_id) ?? new Map<string, number>();
 
-      nodeStats.set(item.event, parseInt(item.count));
-      journeyStats.set(item.node_id, nodeStats);
-      statsMap.set(item.journey_id, journeyStats);
-    }
-  });
+  const params = [workspaceId, ...journeyIds, ...MESSAGE_EVENTS];
+  const resultsSet = await srQuery(query, params);
+  const statsMap = new Map<string, Map<string, Map<string, number>>>();
+
+  for (const item of resultsSet as {
+    journey_id: string;
+    event: string;
+    node_id: string;
+    count: string;
+  }[]) {
+    const { journey_id, event, node_id, count } = item;
+
+    const journeyStats =
+      statsMap.get(journey_id) ?? new Map<string, Map<string, number>>();
+    const nodeStats = journeyStats.get(node_id) ?? new Map<string, number>();
+
+    nodeStats.set(event, parseInt(count));
+    journeyStats.set(node_id, nodeStats);
+    statsMap.set(journey_id, journeyStats);
+  }
 
   for (const journey of journeys) {
     const journeyStats = statsMap.get(journey.id);
@@ -464,7 +444,6 @@ export async function getJourneysStats({
   workspaceId: string;
   journeyIds?: string[];
 }): Promise<JourneyStats[]> {
-  const qb = new ClickHouseQueryBuilder();
   const conditions: SQL[] = [
     not(eq(dbJourney.status, JourneyResourceStatusEnum.NotStarted)),
     isNotNull(dbJourney.definition),
@@ -479,24 +458,22 @@ export async function getJourneysStats({
   if (!journeyIds.length) {
     return [];
   }
-  const workspaceIdQuery = qb.addQueryValue(workspaceId, "String");
-  const journeyIdsQuery = qb.addQueryValue(journeyIds, "Array(String)");
 
   const query = `
     select
-        JSON_VALUE(
+        JSON_EXTRACT(
             message_raw,
             '$.properties.journeyId'
         ) journey_id,
-        JSON_VALUE(
+        JSON_EXTRACT(
             message_raw,
             '$.properties.nodeId'
         ) node_id,
-        uniq(message_id) as count
+        COUNT(DISTINCT message_id) as count
     from user_events_v2
     where
-        workspace_id = ${workspaceIdQuery}
-        and journey_id in ${journeyIdsQuery}
+        workspace_id = ?
+        and JSON_EXTRACT(message_raw, '$.properties.journeyId') in (${journeyIds.map(() => "?").join(", ")})
         and event_type = 'track'
         and event = 'DFJourneyNodeProcessed'
     group by journey_id, node_id
@@ -507,11 +484,7 @@ export async function getJourneysStats({
   );
 
   const [statsResultSet, messageStats] = await Promise.all([
-    chQuery({
-      query,
-      query_params: qb.getQueries(),
-      format: "JSONEachRow",
-    }),
+    srQuery(query, [workspaceId, ...journeyIds]),
     getJourneyMessageStats({
       workspaceId,
       journeys: enrichedJourneys.flatMap((j) => {
@@ -538,46 +511,29 @@ export async function getJourneysStats({
     }),
   ]);
 
-  const stream = statsResultSet.stream();
   // journey id -> node id -> count
   const journeyNodeProcessedMap = new Map<string, Map<string, number>>();
 
-  const rowPromises: Promise<unknown>[] = [];
-  stream.on("data", (rows: Row[]) => {
-    rows.forEach((row: Row) => {
-      const promise = (async () => {
-        const json = await row.json();
-        const validated = schemaValidateWithErr(json, JourneyMessageStatsRow);
-        if (validated.isErr()) {
-          logger().error(
-            { workspaceId, err: validated.error },
-            "Failed to validate row from clickhouse for journey stats",
-          );
-          return;
-        }
-        const {
-          node_id: nodeId,
-          count,
-          journey_id: journeyId,
-        } = validated.value;
+  for (const row of statsResultSet as {
+    journey_id: string;
+    node_id: string;
+    count: string;
+  }[]) {
+    const validated = schemaValidateWithErr(row, JourneyMessageStatsRow);
+    if (validated.isErr()) {
+      logger().error(
+        { workspaceId, err: validated.error },
+        "Failed to validate row from StarRocks for journey stats",
+      );
+      continue;
+    }
+    const { node_id: nodeId, count, journey_id: journeyId } = validated.value;
 
-        const nodeMap =
-          journeyNodeProcessedMap.get(journeyId) ?? new Map<string, number>();
-        nodeMap.set(nodeId, parseInt(count));
-        journeyNodeProcessedMap.set(journeyId, nodeMap);
-      })();
-      rowPromises.push(promise);
-    });
-  });
-
-  await Promise.all([
-    new Promise((resolve) => {
-      stream.on("end", () => {
-        resolve(0);
-      });
-    }),
-    ...rowPromises,
-  ]);
+    const nodeMap =
+      journeyNodeProcessedMap.get(journeyId) ?? new Map<string, number>();
+    nodeMap.set(nodeId, parseInt(count));
+    journeyNodeProcessedMap.set(journeyId, nodeMap);
+  }
 
   const journeysStats: JourneyStats[] = [];
 
@@ -986,7 +942,7 @@ export async function upsertJourney(
         journey.status === JourneyResourceStatusEnum.Running &&
         priorDefinition.isOk() &&
         priorDefinition.value.entryNode.type ===
-          JourneyNodeType.SegmentEntryNode
+        JourneyNodeType.SegmentEntryNode
       )
     ) {
       const segment = await findSegmentResource({

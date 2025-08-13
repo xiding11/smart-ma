@@ -1,7 +1,7 @@
 /* eslint-disable no-await-in-loop */
 import { assertUnreachable } from "isomorphic-lib/src/typeAssertions";
 
-import { ClickHouseQueryBuilder, query as chQuery } from "../../../clickhouse";
+import { query as chQuery, ClickHouseQueryBuilder } from "../../../clickhouse";
 import config from "../../../config";
 import { QUEUE_ITEM_PRIORITIES } from "../../../constants";
 import { findAllIntegrationResources } from "../../../integrations";
@@ -66,16 +66,16 @@ export async function computePropertiesIncrementalArgs({
     segmentIds !== undefined && segmentIds.length === 0
       ? []
       : findManySegmentResourcesSafe({
-          workspaceId,
-          requireRunning: true,
-          segmentIds,
-        }),
+        workspaceId,
+        requireRunning: true,
+        segmentIds,
+      }),
     integrationIds !== undefined && integrationIds.length === 0
       ? []
       : findAllIntegrationResources({
-          workspaceId,
-          ids: integrationIds,
-        }),
+        workspaceId,
+        ids: integrationIds,
+      }),
   ]);
   const args = {
     workspaceId,
@@ -374,7 +374,7 @@ export async function getEventCountInPeriod({
     query,
     query_params: qb.getQueries(),
   });
-  const rows = await result.json<{ cnt: number }>();
+  const rows = await result.json<{ cnt: number }[]>();
   return rows[0]?.cnt ?? 0;
 }
 

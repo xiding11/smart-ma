@@ -8,11 +8,6 @@ import {
 import { parseUserProperty } from "isomorphic-lib/src/userProperties";
 import { ok, Result } from "neverthrow";
 
-import {
-  ClickHouseQueryBuilder,
-  command as chCommand,
-  query as chQuery,
-} from "./clickhouse";
 import { db } from "./db";
 import {
   segment as dbSegment,
@@ -24,6 +19,7 @@ import {
 } from "./db/schema";
 import logger from "./logger";
 import { deserializeCursor, serializeCursor } from "./pagination";
+import { command as srCommand, query as srQuery } from "./starrocks";
 import {
   CursorDirectionEnum,
   DBResourceTypeEnum,
@@ -80,7 +76,7 @@ export async function getUsers(
       .where(eq(dbWorkspace.parentWorkspaceId, workspaceId))
   ).map((o) => o.id);
 
-  // TODO implement alternate sorting
+  // Parse cursor
   let cursor: Cursor | null = null;
   if (unparsedCursor) {
     try {
@@ -96,37 +92,78 @@ export async function getUsers(
     }
   }
 
-  const qb = new ClickHouseQueryBuilder();
-  const cursorClause = cursor
-    ? `and user_id ${
-        direction === CursorDirectionEnum.After ? ">" : "<="
-      } ${qb.addQueryValue(cursor[CursorKey.UserIdKey], "String")}`
-    : "";
+  // Build parameters for StarRocks query
+  const params: unknown[] = [];
 
-  const computedPropertyIds = [
-    ...(userPropertyFilter?.map((property) => property.id) ?? []),
-    ...(segmentFilter ?? []),
-  ];
-  const selectUserIdColumns = ["user_id"];
+  // Workspace condition
+  const whereConditions: string[] = [];
+  if (childWorkspaceIds.length > 0) {
+    const allWorkspaceIds = [workspaceId, ...childWorkspaceIds];
+    const placeholders = allWorkspaceIds.map(() => "?").join(",");
+    whereConditions.push(`workspace_id IN (${placeholders})`);
+    params.push(...allWorkspaceIds);
+  } else {
+    whereConditions.push(`workspace_id = ?`);
+    params.push(workspaceId);
+  }
 
-  const havingSubClauses: string[] = [];
-  for (const property of userPropertyFilter ?? []) {
-    const varName = qb.getVariableName();
-    selectUserIdColumns.push(
-      `argMax(if(computed_property_id = ${qb.addQueryValue(property.id, "String")}, user_property_value, null), assigned_at) as ${varName}`,
+  // Cursor condition
+  if (cursor) {
+    whereConditions.push(
+      `user_id ${direction === CursorDirectionEnum.After ? ">" : "<="} ?`,
     );
-    havingSubClauses.push(
-      `${varName} IN (${qb.addQueryValue(property.values, "Array(String)")})`,
-    );
+    params.push(cursor[CursorKey.UserIdKey]);
   }
-  for (const segment of segmentFilter ?? []) {
-    const varName = qb.getVariableName();
-    selectUserIdColumns.push(
-      `argMax(if(computed_property_id = ${qb.addQueryValue(segment, "String")}, segment_value, null), assigned_at) as ${varName}`,
-    );
-    havingSubClauses.push(`${varName} == True`);
+
+  // User IDs filter
+  if (userIds && userIds.length > 0) {
+    const placeholders = userIds.map(() => "?").join(",");
+    whereConditions.push(`user_id IN (${placeholders})`);
+    params.push(...userIds);
   }
-  if (subscriptionGroupFilter) {
+
+  // Build base user query
+  let baseQuery = `
+    SELECT DISTINCT user_id
+    FROM user_properties
+    WHERE ${whereConditions.join(" AND ")}
+  `;
+
+  // Apply user property filters using EXISTS subqueries
+  if (userPropertyFilter && userPropertyFilter.length > 0) {
+    for (const property of userPropertyFilter) {
+      const valuePlaceholders = property.values.map(() => "?").join(",");
+      baseQuery += `
+        AND EXISTS (
+          SELECT 1 FROM user_properties up 
+          WHERE up.workspace_id = user_properties.workspace_id 
+            AND up.user_id = user_properties.user_id 
+            AND up.user_property_id = ?
+            AND up.user_property_value IN (${valuePlaceholders})
+        )
+      `;
+      params.push(property.id, ...property.values);
+    }
+  }
+
+  // Apply segment filters using EXISTS subqueries
+  if (segmentFilter && segmentFilter.length > 0) {
+    for (const segmentId of segmentFilter) {
+      baseQuery += `
+        AND EXISTS (
+          SELECT 1 FROM segment_assignments sa 
+          WHERE sa.workspace_id = user_properties.workspace_id 
+            AND sa.user_id = user_properties.user_id 
+            AND sa.segment_id = ? 
+            AND sa.in_segment = true
+        )
+      `;
+      params.push(segmentId);
+    }
+  }
+
+  // Apply subscription group filters
+  if (subscriptionGroupFilter && subscriptionGroupFilter.length > 0) {
     const subscriptionGroupsRows = await db()
       .select({
         id: dbSubscriptionGroup.id,
@@ -139,6 +176,7 @@ export async function getUsers(
         eq(dbSegment.subscriptionGroupId, dbSubscriptionGroup.id),
       )
       .where(inArray(dbSubscriptionGroup.id, subscriptionGroupFilter));
+
     const subscriptionGroups = subscriptionGroupsRows.reduce(
       (acc, subscriptionGroup) => {
         acc.set(subscriptionGroup.id, {
@@ -147,21 +185,15 @@ export async function getUsers(
         });
         return acc;
       },
-      new Map<
-        string,
-        {
-          type: SubscriptionGroupType;
-          segmentId: string;
-        }
-      >(),
+      new Map<string, { type: SubscriptionGroupType; segmentId: string }>(),
     );
 
-    for (const subscriptionGroup of subscriptionGroupFilter ?? []) {
-      const sg = subscriptionGroups.get(subscriptionGroup);
+    for (const subscriptionGroupId of subscriptionGroupFilter) {
+      const sg = subscriptionGroups.get(subscriptionGroupId);
       if (!sg) {
         logger().error(
           {
-            subscriptionGroupId: subscriptionGroup,
+            subscriptionGroupId,
             workspaceId,
           },
           "subscription group not found",
@@ -171,77 +203,62 @@ export async function getUsers(
         }
         continue;
       }
+
       const { type, segmentId } = sg;
-
-      computedPropertyIds.push(segmentId);
-
-      const varName = qb.getVariableName();
-      selectUserIdColumns.push(
-        `argMax(if(computed_property_id = ${qb.addQueryValue(segmentId, "String")}, segment_value, null), assigned_at) as ${varName}`,
-      );
       if (type === SubscriptionGroupType.OptOut) {
-        havingSubClauses.push(`(${varName} == True OR ${varName} IS NULL)`);
+        // OptOut: user is included if NOT in segment OR segment assignment doesn't exist
+        baseQuery += `
+          AND NOT EXISTS (
+            SELECT 1 FROM segment_assignments sa 
+            WHERE sa.workspace_id = user_properties.workspace_id 
+              AND sa.user_id = user_properties.user_id 
+              AND sa.segment_id = ? 
+              AND sa.in_segment = true
+          )
+        `;
       } else {
-        havingSubClauses.push(`${varName} == True`);
+        // OptIn: user must be in segment
+        baseQuery += `
+          AND EXISTS (
+            SELECT 1 FROM segment_assignments sa 
+            WHERE sa.workspace_id = user_properties.workspace_id 
+              AND sa.user_id = user_properties.user_id 
+              AND sa.segment_id = ? 
+              AND sa.in_segment = true
+          )
+        `;
       }
+      params.push(segmentId);
     }
   }
 
-  const havingClause =
-    havingSubClauses.length > 0
-      ? `HAVING ${havingSubClauses.join(" AND ")}`
-      : "";
-  const selectedStr = selectUserIdColumns.join(", ");
-  const userIdsClause = userIds
-    ? `AND user_id IN (${qb.addQueryValue(userIds, "Array(String)")})`
-    : "";
-
-  const workspaceIdClause =
-    childWorkspaceIds.length > 0
-      ? `workspace_id IN (${qb.addQueryValue(childWorkspaceIds, "Array(String)")})`
-      : `workspace_id = ${qb.addQueryValue(workspaceId, "String")}`;
-
-  const query = `
-    SELECT
-      assignments.user_id,
-      groupArrayIf(
-        (assignments.computed_property_id, assignments.last_user_property_value),
-        assignments.type = 'user_property'
-      ) AS user_properties,
-      groupArrayIf(
-        (assignments.computed_property_id, assignments.last_segment_value),
-        assignments.type = 'segment'
-      ) AS segments
-    FROM (
-      SELECT
-          cp.user_id,
-          cp.computed_property_id,
-          cp.type,
-          argMax(user_property_value, assigned_at) AS last_user_property_value,
-          argMax(segment_value, assigned_at) AS last_segment_value
-      FROM computed_property_assignments_v2 cp
-      WHERE
-        ${workspaceIdClause}
-        AND cp.user_id IN (SELECT user_id FROM (
-          SELECT
-            ${selectedStr}
-          FROM computed_property_assignments_v2
-          WHERE
-            ${workspaceIdClause}
-            ${cursorClause}
-            ${userIdsClause}
-          GROUP BY workspace_id, user_id
-          ${havingClause}
-          ORDER BY
-            user_id ${direction === CursorDirectionEnum.After ? "ASC" : "DESC"}
-          LIMIT ${limit}
-        ))
-      GROUP BY cp.user_id, cp.computed_property_id, cp.type
-    ) as assignments
-    GROUP BY assignments.user_id
-    ORDER BY
-      assignments.user_id ASC
+  // Add ordering and limit to base query
+  baseQuery += `
+    ORDER BY user_id ${direction === CursorDirectionEnum.After ? "ASC" : "DESC"}
+    LIMIT ?
   `;
+  params.push(limit);
+
+  // Build final query to get user data with properties and segments
+  const finalQuery = `
+    WITH filtered_users AS (${baseQuery})
+    SELECT
+      fu.user_id,
+      ARRAY_AGG(CASE WHEN up.user_property_id IS NOT NULL 
+                THEN ARRAY[up.user_property_id, up.user_property_value] END) AS user_properties,
+      ARRAY_AGG(CASE WHEN sa.segment_id IS NOT NULL AND sa.in_segment = true 
+                THEN ARRAY[sa.segment_id, 'true'] END) AS segments
+    FROM filtered_users fu
+    LEFT JOIN user_properties up ON up.workspace_id = ? AND up.user_id = fu.user_id
+    LEFT JOIN segment_assignments sa ON sa.workspace_id = ? AND sa.user_id = fu.user_id
+    GROUP BY fu.user_id
+    ORDER BY fu.user_id ASC
+  `;
+
+  // Add workspace parameters for JOINs
+  params.push(workspaceId, workspaceId);
+
+  // Get metadata for properties and segments
   const userPropertyCondition: SQL[] = [
     childWorkspaceIds.length > 0
       ? inArray(dbUserProperty.workspaceId, childWorkspaceIds)
@@ -257,14 +274,9 @@ export async function getUsers(
     childWorkspaceIds.length > 0
       ? inArray(dbSegment.workspaceId, childWorkspaceIds)
       : eq(dbSegment.workspaceId, workspaceId);
+
   const [results, userProperties, segments] = await Promise.all([
-    chQuery({
-      query,
-      query_params: qb.getQueries(),
-      clickhouse_settings: {
-        output_format_json_named_tuples_as_objects: 0,
-      },
-    }),
+    srQuery(finalQuery, params),
     db()
       .select({
         name: dbUserProperty.name,
@@ -275,10 +287,12 @@ export async function getUsers(
       .where(and(...userPropertyCondition)),
     db().select().from(dbSegment).where(segmentCondition),
   ]);
+
   const segmentNameById = new Map<string, Segment>();
   for (const segment of segments) {
     segmentNameById.set(segment.id, segment);
   }
+
   const userPropertyById = new Map<
     string,
     Pick<UserProperty, "id" | "name"> & {
@@ -311,87 +325,89 @@ export async function getUsers(
     });
   }
 
-  const rows = await results.json<{
+  const rows = results as {
     user_id: string;
-    segments: [string, string][];
-    user_properties: [string, string][];
-  }>();
+    segments: [string, string][] | null;
+    user_properties: [string, string][] | null;
+  }[];
+
   logger().debug(
     {
       rows,
     },
     "get users rows",
   );
+
   const users: GetUsersResponseItem[] = rows.map((row) => {
-    const userSegments: GetUsersResponseItem["segments"] = row.segments.flatMap(
-      ([id, value]) => {
-        const segment = segmentNameById.get(id);
-        if (!segment || !value) {
-          logger().error(
-            {
-              id,
-              workspaceId,
-            },
-            "segment not found",
-          );
-          return [];
+    const userSegments: GetUsersResponseItem["segments"] = (
+      row.segments ?? []
+    ).flatMap(([id, value]) => {
+      const segment = segmentNameById.get(id);
+      if (!segment || !value) {
+        logger().error(
+          {
+            id,
+            workspaceId,
+          },
+          "segment not found",
+        );
+        return [];
+      }
+      if (!allowInternalSegment && segment.resourceType === "Internal") {
+        logger().debug(
+          {
+            segment,
+            workspaceId,
+          },
+          "skipping internal segment",
+        );
+        return [];
+      }
+      return {
+        id,
+        name: segment.name,
+      };
+    });
+
+    const properties: GetUsersResponseItem["properties"] = (
+      row.user_properties ?? []
+    ).reduce<GetUsersResponseItem["properties"]>((acc, [id, value]) => {
+      const up = userPropertyById.get(id);
+      if (!up) {
+        logger().error(
+          {
+            id,
+            workspaceId,
+          },
+          "user property not found",
+        );
+        if (throwOnError) {
+          throw new Error("user property not found");
         }
-        if (!allowInternalSegment && segment.resourceType === "Internal") {
-          logger().debug(
-            {
-              segment,
-              workspaceId,
-            },
-            "skipping internal segment",
-          );
-          return [];
+        return acc;
+      }
+      const parsedValue = parseUserProperty(up.definition, value);
+      if (parsedValue.isErr()) {
+        logger().error(
+          {
+            err: parsedValue.error,
+            id,
+            workspaceId,
+          },
+          "failed to parse user property value",
+        );
+        if (throwOnError) {
+          throw new Error("failed to parse user property value");
         }
-        return {
-          id,
-          name: segment.name,
-        };
-      },
-    );
-    const properties: GetUsersResponseItem["properties"] =
-      row.user_properties.reduce<GetUsersResponseItem["properties"]>(
-        (acc, [id, value]) => {
-          const up = userPropertyById.get(id);
-          if (!up) {
-            logger().error(
-              {
-                id,
-                workspaceId,
-              },
-              "user property not found",
-            );
-            if (throwOnError) {
-              throw new Error("user property not found");
-            }
-            return acc;
-          }
-          const parsedValue = parseUserProperty(up.definition, value);
-          if (parsedValue.isErr()) {
-            logger().error(
-              {
-                err: parsedValue.error,
-                id,
-                workspaceId,
-              },
-              "failed to parse user property value",
-            );
-            if (throwOnError) {
-              throw new Error("failed to parse user property value");
-            }
-            return acc;
-          }
-          acc[id] = {
-            name: up.name,
-            value: parsedValue.value,
-          };
-          return acc;
-        },
-        {},
-      );
+        return acc;
+      }
+      acc[id] = {
+        name: up.name,
+        value: parsedValue.value,
+      };
+      return acc;
+    }, {});
+
     const user: GetUsersResponseItem = {
       id: row.user_id,
       segments: userSegments,
@@ -441,46 +457,24 @@ export async function deleteUsers({
   workspaceId,
   userIds,
 }: DeleteUsersRequest): Promise<void> {
-  const qb = new ClickHouseQueryBuilder();
-
-  // Define shared query values
-  const workspaceIdParam = qb.addQueryValue(workspaceId, "String");
-  const userIdsParam = qb.addQueryValue(userIds, "Array(String)");
+  // StarRocks DELETE queries - simpler than ClickHouse
+  const baseParams = [workspaceId, ...userIds];
+  const userIdPlaceholders = userIds.map(() => "?").join(", ");
 
   const queries = [
     // Delete from user_events_v2
-    `DELETE FROM user_events_v2 WHERE workspace_id = ${workspaceIdParam}
-     AND user_id IN (${userIdsParam}) settings mutations_sync = 0, lightweight_deletes_sync = 0;`,
-
-    // Delete from computed_property_state_v2
-    `DELETE FROM computed_property_state_v2 WHERE workspace_id = ${workspaceIdParam}
-     AND user_id IN (${userIdsParam}) settings mutations_sync = 0, lightweight_deletes_sync = 0;`,
-
-    // Delete from computed_property_assignments_v2
-    `DELETE FROM computed_property_assignments_v2 WHERE workspace_id = ${workspaceIdParam}
-     AND user_id IN (${userIdsParam}) settings mutations_sync = 0, lightweight_deletes_sync = 0;`,
-
-    // Delete from processed_computed_properties_v2
-    `DELETE FROM processed_computed_properties_v2 WHERE workspace_id = ${workspaceIdParam}
-     AND user_id IN (${userIdsParam}) settings mutations_sync = 0, lightweight_deletes_sync = 0;`,
-
-    // Delete from computed_property_state_index
-    `DELETE FROM computed_property_state_index WHERE workspace_id = ${workspaceIdParam}
-     AND user_id IN (${userIdsParam}) settings mutations_sync = 0, lightweight_deletes_sync = 0;`,
-
-    // Delete from resolved_segment_state
-    `DELETE FROM resolved_segment_state WHERE workspace_id = ${workspaceIdParam}
-     AND user_id IN (${userIdsParam}) settings mutations_sync = 0, lightweight_deletes_sync = 0;`,
+    `DELETE FROM user_events_v2 WHERE workspace_id = ? AND user_id IN (${userIdPlaceholders})`,
+    // Delete from user_properties (primary key table)
+    `DELETE FROM user_properties WHERE workspace_id = ? AND user_id IN (${userIdPlaceholders})`,
+    // Delete from segment_assignments (primary key table)
+    `DELETE FROM segment_assignments WHERE workspace_id = ? AND user_id IN (${userIdPlaceholders})`,
+    // Delete from group_assignments (primary key table)
+    `DELETE FROM group_assignments WHERE workspace_id = ? AND user_id IN (${userIdPlaceholders})`,
   ];
 
   await Promise.all([
-    // Execute all Clickhouse deletion queries
-    ...queries.map((query) =>
-      chCommand({
-        query,
-        query_params: qb.getQueries(),
-      }),
-    ),
+    // Execute all StarRocks deletion queries
+    ...queries.map((query) => srCommand(query, baseParams)),
     // Delete from postgres tables
     db()
       .delete(dbUserPropertyAssignment)
@@ -506,45 +500,20 @@ export async function deleteAllUsers({
 }: {
   workspaceId: string;
 }): Promise<void> {
-  const qb = new ClickHouseQueryBuilder();
-
-  // Define shared query value
-  const workspaceIdParam = qb.addQueryValue(workspaceId, "String");
-
   const queries = [
     // Delete from user_events_v2
-    `DELETE FROM user_events_v2 WHERE workspace_id = ${workspaceIdParam}
-     settings mutations_sync = 0, lightweight_deletes_sync = 0;`,
-
-    // Delete from computed_property_state_v2
-    `DELETE FROM computed_property_state_v2 WHERE workspace_id = ${workspaceIdParam}
-     settings mutations_sync = 0, lightweight_deletes_sync = 0;`,
-
-    // Delete from computed_property_assignments_v2
-    `DELETE FROM computed_property_assignments_v2 WHERE workspace_id = ${workspaceIdParam}
-     settings mutations_sync = 0, lightweight_deletes_sync = 0;`,
-
-    // Delete from processed_computed_properties_v2
-    `DELETE FROM processed_computed_properties_v2 WHERE workspace_id = ${workspaceIdParam}
-     settings mutations_sync = 0, lightweight_deletes_sync = 0;`,
-
-    // Delete from computed_property_state_index
-    `DELETE FROM computed_property_state_index WHERE workspace_id = ${workspaceIdParam}
-     settings mutations_sync = 0, lightweight_deletes_sync = 0;`,
-
-    // Delete from resolved_segment_state
-    `DELETE FROM resolved_segment_state WHERE workspace_id = ${workspaceIdParam}
-     settings mutations_sync = 0, lightweight_deletes_sync = 0;`,
+    `DELETE FROM user_events_v2 WHERE workspace_id = ?`,
+    // Delete from user_properties (primary key table)
+    `DELETE FROM user_properties WHERE workspace_id = ?`,
+    // Delete from segment_assignments (primary key table)
+    `DELETE FROM segment_assignments WHERE workspace_id = ?`,
+    // Delete from group_assignments (primary key table)
+    `DELETE FROM group_assignments WHERE workspace_id = ?`,
   ];
 
   await Promise.all([
-    // Execute all Clickhouse deletion queries
-    ...queries.map((query) =>
-      chCommand({
-        query,
-        query_params: qb.getQueries(),
-      }),
-    ),
+    // Execute all StarRocks deletion queries
+    ...queries.map((query) => srCommand(query, [workspaceId])),
     // Delete from postgres tables
     db()
       .delete(dbUserPropertyAssignment)
@@ -571,34 +540,70 @@ export async function getUsersCount({
       .where(eq(dbWorkspace.parentWorkspaceId, workspaceId))
   ).map((o) => o.id);
 
-  const qb = new ClickHouseQueryBuilder();
+  // Build parameter array for StarRocks query
+  const params: any[] = [];
+  const whereConditions: string[] = [];
 
-  const computedPropertyIds = [
-    ...(userPropertyFilter?.map((property) => property.id) ?? []),
-    ...(segmentFilter ?? []),
-  ];
-
-  const selectUserIdColumns = ["user_id"];
-
-  const havingSubClauses: string[] = [];
-  for (const property of userPropertyFilter ?? []) {
-    const varName = qb.getVariableName();
-    selectUserIdColumns.push(
-      `argMax(if(computed_property_id = ${qb.addQueryValue(property.id, "String")}, user_property_value, null), assigned_at) as ${varName}`,
-    );
-    havingSubClauses.push(
-      `${varName} IN (${qb.addQueryValue(property.values, "Array(String)")})`,
-    );
-  }
-  for (const segment of segmentFilter ?? []) {
-    const varName = qb.getVariableName();
-    selectUserIdColumns.push(
-      `argMax(if(computed_property_id = ${qb.addQueryValue(segment, "String")}, segment_value, null), assigned_at) as ${varName}`,
-    );
-    havingSubClauses.push(`${varName} = True`);
+  // Workspace filter
+  if (childWorkspaceIds.length > 0) {
+    const allWorkspaceIds = [workspaceId, ...childWorkspaceIds];
+    const placeholders = allWorkspaceIds.map(() => "?").join(",");
+    whereConditions.push(`u.workspace_id IN (${placeholders})`);
+    params.push(...allWorkspaceIds);
+  } else {
+    whereConditions.push(`u.workspace_id = ?`);
+    params.push(workspaceId);
   }
 
-  if (subscriptionGroupFilter) {
+  // User IDs filter
+  if (userIds && userIds.length > 0) {
+    const placeholders = userIds.map(() => "?").join(",");
+    whereConditions.push(`u.user_id IN (${placeholders})`);
+    params.push(...userIds);
+  }
+
+  // Build base query for user counting
+  let baseQuery = `
+    SELECT DISTINCT u.user_id
+    FROM user_properties u
+    WHERE ${whereConditions.join(" AND ")}
+  `;
+
+  // Apply user property filters using EXISTS subqueries
+  if (userPropertyFilter && userPropertyFilter.length > 0) {
+    for (const property of userPropertyFilter) {
+      const valuePlaceholders = property.values.map(() => "?").join(",");
+      baseQuery += `
+        AND EXISTS (
+          SELECT 1 FROM user_properties up 
+          WHERE up.workspace_id = u.workspace_id 
+            AND up.user_id = u.user_id 
+            AND up.user_property_id = ?
+            AND up.user_property_value IN (${valuePlaceholders})
+        )
+      `;
+      params.push(property.id, ...property.values);
+    }
+  }
+
+  // Apply segment filters using EXISTS subqueries
+  if (segmentFilter && segmentFilter.length > 0) {
+    for (const segmentId of segmentFilter) {
+      baseQuery += `
+        AND EXISTS (
+          SELECT 1 FROM segment_assignments sa 
+          WHERE sa.workspace_id = u.workspace_id 
+            AND sa.user_id = u.user_id 
+            AND sa.segment_id = ? 
+            AND sa.in_segment = true
+        )
+      `;
+      params.push(segmentId);
+    }
+  }
+
+  // Apply subscription group filters
+  if (subscriptionGroupFilter && subscriptionGroupFilter.length > 0) {
     const subscriptionGroupsRows = await db()
       .select({
         id: dbSubscriptionGroup.id,
@@ -611,6 +616,7 @@ export async function getUsersCount({
         eq(dbSegment.subscriptionGroupId, dbSubscriptionGroup.id),
       )
       .where(inArray(dbSubscriptionGroup.id, subscriptionGroupFilter));
+
     const subscriptionGroups = subscriptionGroupsRows.reduce(
       (acc, subscriptionGroup) => {
         acc.set(subscriptionGroup.id, {
@@ -619,79 +625,60 @@ export async function getUsersCount({
         });
         return acc;
       },
-      new Map<
-        string,
-        {
-          type: SubscriptionGroupType;
-          segmentId: string;
-        }
-      >(),
+      new Map<string, { type: SubscriptionGroupType; segmentId: string }>(),
     );
 
-    for (const subscriptionGroup of subscriptionGroupFilter ?? []) {
-      const sg = subscriptionGroups.get(subscriptionGroup);
+    for (const subscriptionGroupId of subscriptionGroupFilter) {
+      const sg = subscriptionGroups.get(subscriptionGroupId);
       if (!sg) {
         logger().error(
           {
-            subscriptionGroupId: subscriptionGroup,
+            subscriptionGroupId,
             workspaceId,
           },
           "subscription group not found",
         );
         continue;
       }
+
       const { type, segmentId } = sg;
-      const varName = qb.getVariableName();
-      computedPropertyIds.push(segmentId);
-      selectUserIdColumns.push(
-        `argMax(if(computed_property_id = ${qb.addQueryValue(segmentId, "String")}, segment_value, null), assigned_at) as ${varName}`,
-      );
       if (type === SubscriptionGroupType.OptOut) {
-        havingSubClauses.push(`(${varName} == True OR ${varName} IS NULL)`);
+        // OptOut: user is included if NOT in segment OR segment assignment doesn't exist
+        baseQuery += `
+          AND NOT EXISTS (
+            SELECT 1 FROM segment_assignments sa 
+            WHERE sa.workspace_id = u.workspace_id 
+              AND sa.user_id = u.user_id 
+              AND sa.segment_id = ? 
+              AND sa.in_segment = true
+          )
+        `;
       } else {
-        havingSubClauses.push(`${varName} == True`);
+        // OptIn: user must be in segment
+        baseQuery += `
+          AND EXISTS (
+            SELECT 1 FROM segment_assignments sa 
+            WHERE sa.workspace_id = u.workspace_id 
+              AND sa.user_id = u.user_id 
+              AND sa.segment_id = ? 
+              AND sa.in_segment = true
+          )
+        `;
       }
+      params.push(segmentId);
     }
   }
-  const havingClause =
-    havingSubClauses.length > 0
-      ? `HAVING ${havingSubClauses.join(" AND ")}`
-      : "";
-  const selectUserIdStr = selectUserIdColumns.join(", ");
-  const userIdsClause = userIds
-    ? `AND user_id IN (${qb.addQueryValue(userIds, "Array(String)")})`
-    : "";
 
-  const workspaceIdClause =
-    childWorkspaceIds.length > 0
-      ? `workspace_id IN (${qb.addQueryValue(childWorkspaceIds, "Array(String)")})`
-      : `workspace_id = ${qb.addQueryValue(workspaceId, "String")}`;
+  // Final count query
+  const countQuery = `SELECT COUNT(*) as user_count FROM (${baseQuery}) counted_users`;
 
-  // Using a similar nested query approach as getUsers
-  const query = `
-    SELECT
-      uniqExact(user_id) as user_count
-    FROM (
-      SELECT
-        ${selectUserIdStr}
-      FROM computed_property_assignments_v2
-      WHERE
-        ${workspaceIdClause}
-        ${userIdsClause}
-      GROUP BY workspace_id, user_id
-      ${havingClause}
-    )
-  `;
-
-  const results = await chQuery({
-    query,
-    query_params: qb.getQueries(),
-  });
-
-  const rows = await results.json<{ user_count: number }>();
-
-  // If no rows returned, count is 0
-  const userCount = rows.length > 0 ? Number(rows[0]?.user_count ?? 0) : 0;
+  const results = await srQuery(countQuery, params);
+  const userCount =
+    results.length > 0
+      ? Number(
+        (results[0] as { user_count: number } | undefined)?.user_count ?? 0,
+      )
+      : 0;
 
   return ok({
     userCount,

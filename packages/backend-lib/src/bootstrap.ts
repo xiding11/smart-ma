@@ -59,7 +59,7 @@ import {
   createKafkaTables,
   createUserEventsTables,
   dropKafkaTables,
-} from "./userEvents/clickhouse";
+} from "./userEvents/starrocks";
 import { upsertWorkspace } from "./workspaces/createWorkspace";
 
 const DOMAIN_REGEX =
@@ -177,96 +177,96 @@ export async function bootstrapPostgres({
     typeof dbUserProperty.$inferInsert,
     "id" | "createdAt" | "updatedAt" | "definitionUpdatedAt"
   >[] = [
-    {
-      name: "id",
-      workspaceId,
-      definition: {
-        type: UserPropertyDefinitionType.Id,
+      {
+        name: "id",
+        workspaceId,
+        definition: {
+          type: UserPropertyDefinitionType.Id,
+        },
+        exampleValue: '"62b44d22-0d14-48bb-80d9-fb5da5b26a0c"',
       },
-      exampleValue: '"62b44d22-0d14-48bb-80d9-fb5da5b26a0c"',
-    },
-    {
-      name: "anonymousId",
-      workspaceId,
-      definition: {
-        type: UserPropertyDefinitionType.AnonymousId,
+      {
+        name: "anonymousId",
+        workspaceId,
+        definition: {
+          type: UserPropertyDefinitionType.AnonymousId,
+        },
+        exampleValue: '"b8fa9198-6475-4b18-bb64-aafd0c8b717e"',
       },
-      exampleValue: '"b8fa9198-6475-4b18-bb64-aafd0c8b717e"',
-    },
-    {
-      name: "email",
-      workspaceId,
-      definition: {
-        type: UserPropertyDefinitionType.Trait,
-        path: "email",
+      {
+        name: "email",
+        workspaceId,
+        definition: {
+          type: UserPropertyDefinitionType.Trait,
+          path: "email",
+        },
+        exampleValue: '"name@email.com"',
       },
-      exampleValue: '"name@email.com"',
-    },
-    {
-      name: "phone",
-      workspaceId,
-      definition: {
-        type: UserPropertyDefinitionType.Trait,
-        path: "phone",
+      {
+        name: "phone",
+        workspaceId,
+        definition: {
+          type: UserPropertyDefinitionType.Trait,
+          path: "phone",
+        },
+        exampleValue: '"8885551234"',
       },
-      exampleValue: '"8885551234"',
-    },
-    {
-      name: "deviceToken",
-      workspaceId,
-      definition: {
-        type: UserPropertyDefinitionType.Trait,
-        path: "deviceToken",
+      {
+        name: "deviceToken",
+        workspaceId,
+        definition: {
+          type: UserPropertyDefinitionType.Trait,
+          path: "deviceToken",
+        },
+        exampleValue:
+          '"1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"',
       },
-      exampleValue:
-        '"1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"',
-    },
-    {
-      name: "firstName",
-      workspaceId,
-      definition: {
-        type: UserPropertyDefinitionType.Trait,
-        path: "firstName",
+      {
+        name: "firstName",
+        workspaceId,
+        definition: {
+          type: UserPropertyDefinitionType.Trait,
+          path: "firstName",
+        },
+        exampleValue: '"Matt"',
       },
-      exampleValue: '"Matt"',
-    },
-    {
-      name: "lastName",
-      workspaceId,
-      definition: {
-        type: UserPropertyDefinitionType.Trait,
-        path: "lastName",
+      {
+        name: "lastName",
+        workspaceId,
+        definition: {
+          type: UserPropertyDefinitionType.Trait,
+          path: "lastName",
+        },
+        exampleValue: '"Smith"',
       },
-      exampleValue: '"Smith"',
-    },
-    {
-      name: "language",
-      workspaceId,
-      definition: {
-        type: UserPropertyDefinitionType.Trait,
-        path: "language",
+      {
+        name: "language",
+        workspaceId,
+        definition: {
+          type: UserPropertyDefinitionType.Trait,
+          path: "language",
+        },
+        exampleValue: '"en-US"',
       },
-      exampleValue: '"en-US"',
-    },
-    {
-      name: "accountManager",
-      workspaceId,
-      definition: {
-        type: UserPropertyDefinitionType.Trait,
-        path: "accountManager",
+      {
+        name: "accountManager",
+        workspaceId,
+        definition: {
+          type: UserPropertyDefinitionType.Trait,
+          path: "accountManager",
+        },
+        exampleValue: '"jane.johnson@example.com"',
       },
-      exampleValue: '"jane.johnson@example.com"',
-    },
-    {
-      name: "latLon",
-      workspaceId,
-      definition: {
-        type: UserPropertyDefinitionType.Trait,
-        path: "latLon",
+      {
+        name: "latLon",
+        workspaceId,
+        definition: {
+          type: UserPropertyDefinitionType.Trait,
+          path: "latLon",
+        },
+        exampleValue: "33.812511,-117.9189762",
       },
-      exampleValue: "33.812511,-117.9189762",
-    },
-  ];
+    ];
   if (userPropertyAllowList) {
     userProperties = userProperties.filter((up) =>
       userPropertyAllowList.has(up.name),
@@ -328,23 +328,23 @@ export async function bootstrapPostgres({
     }),
     testEmailProvider
       ? insert({
-          table: dbDefaultEmailProvider,
-          values: {
-            workspaceId,
-            emailProviderId: testEmailProvider.id,
-          },
-          doNothingOnConflict: true,
-        }).then(unwrap)
+        table: dbDefaultEmailProvider,
+        values: {
+          workspaceId,
+          emailProviderId: testEmailProvider.id,
+        },
+        doNothingOnConflict: true,
+      }).then(unwrap)
       : undefined,
     testSmsProvider
       ? insert({
-          table: dbDefaultSmsProvider,
-          values: {
-            workspaceId,
-            smsProviderId: testSmsProvider.id,
-          },
-          doNothingOnConflict: true,
-        }).then(unwrap)
+        table: dbDefaultSmsProvider,
+        values: {
+          workspaceId,
+          smsProviderId: testSmsProvider.id,
+        },
+        doNothingOnConflict: true,
+      }).then(unwrap)
       : undefined,
   ]);
   const writeKey = writeKeyToHeader({
@@ -402,7 +402,7 @@ export async function bootstrapKafka() {
 
     // Drop and recreate Kafka tables if using Kafka write mode
     try {
-      logger().info("Dropping Kafka clickhouse tables");
+      logger().info("Dropping Kafka tables (StarRocks compatibility)");
       await dropKafkaTables();
     } catch (error) {
       logger().warn("Failed to drop kafka tables, continuing anyway", {
@@ -410,7 +410,7 @@ export async function bootstrapKafka() {
       });
     }
 
-    logger().info("Creating Kafka clickhouse tables");
+    logger().info("Creating Kafka tables (StarRocks compatibility)");
     await createKafkaTables({
       ingressTopic: userEventsTopicName,
     });
@@ -420,7 +420,9 @@ export async function bootstrapKafka() {
 }
 
 export async function bootstrapClickhouse() {
-  logger().info("Bootstrapping clickhouse.");
+  logger().info(
+    "Bootstrapping StarRocks (via ClickHouse compatibility layer).",
+  );
   await createClickhouseDb();
 
   await createUserEventsTables();
@@ -547,7 +549,7 @@ export async function bootstrapDependencies(): Promise<void> {
   const promises = [
     drizzleMigrate(),
     bootstrapClickhouse().catch(
-      handleErrorFactory("failed to bootstrap clickhouse"),
+      handleErrorFactory("failed to bootstrap StarRocks"),
     ),
   ];
   if (config().enableBlobStorage) {
